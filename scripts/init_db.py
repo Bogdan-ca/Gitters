@@ -26,6 +26,13 @@ def _current_period() -> tuple[str, str]:
 
 
 DEMO_BUDGETS = [
+    # Dashboard's `TEAMS` list — these must match dashboard/app.py:33 or
+    # the Budget tab 404s on /budgets/{team}.
+    ("platform", 10_000_000.0),
+    ("research",  5_000_000.0),
+    ("data",      3_000_000.0),
+    ("ml",        7_500_000.0),
+    # Legacy aliases — kept so older scripts / scenarios still resolve.
     ("acme-research", 5_000_000.0),
     ("acme-platform", 10_000_000.0),
 ]
