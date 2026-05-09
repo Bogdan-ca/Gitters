@@ -1,0 +1,45 @@
+# VCS
+.git
+.gitignore
+
+# Python
+__pycache__
+*.py[cod]
+*$py.class
+*.so
+*.egg-info
+build
+dist
+
+# Virtualenvs
+.venv
+venv
+env
+
+# Local secrets — provide via docker --env-file at run time
+.env
+.env.local
+.env.*.local
+
+# SQLite — built fresh inside the container under /data
+*.db
+*.db-journal
+*.sqlite
+*.sqlite3
+
+# IDE / OS
+.vscode
+.idea
+.DS_Store
+
+# Tests / caches
+.pytest_cache
+.coverage
+htmlcov
+.mypy_cache
+.ruff_cache
+
+# Docker artifacts
+Dockerfile
+docker-compose.yml
+.dockerignore

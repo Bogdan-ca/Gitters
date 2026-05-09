@@ -1,0 +1,49 @@
+services:
+  api:
+    build: .
+    image: greenshift:latest
+    container_name: greenshift-api
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      GREENSHIFT_DB: /data/greenshift.db
+    ports:
+      - "8000:8000"
+    volumes:
+      - greenshift-data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+
+  dashboard:
+    image: greenshift:latest
+    container_name: greenshift-dashboard
+    depends_on:
+      api:
+        condition: service_healthy
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      GREENSHIFT_API: http://api:8000
+      GREENSHIFT_DB: /data/greenshift.db
+    command:
+      - streamlit
+      - run
+      - dashboard/app.py
+      - --server.port=8501
+      - --server.address=0.0.0.0
+      - --server.headless=true
+    ports:
+      - "8501:8501"
+    volumes:
+      - greenshift-data:/data
+    restart: unless-stopped
+
+volumes:
+  greenshift-data:
