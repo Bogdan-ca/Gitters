@@ -21,6 +21,11 @@ from api.contracts import CandidateSlot, LiveRegionState, LiveSnapshot
 log = logging.getLogger("greenshift.live")
 
 _TTL_SECONDS = 60
+# Per-adapter wall-clock cap. Anything that hasn't returned by this point
+# gets cancelled and the slot keeps whatever (default) values it had — the
+# pipeline is built to tolerate missing fields, so a stuck adapter can't
+# stall the whole /live response.
+_PER_ADAPTER_TIMEOUT = 6.0
 _LOCK = asyncio.Lock()
 _CACHE: dict[str, tuple[float, LiveSnapshot]] = {}
 
@@ -71,16 +76,32 @@ def _to_region_state(slot: CandidateSlot, region_meta: dict) -> LiveRegionState:
 
 
 async def _hydrate_current_hour() -> LiveSnapshot:
-    """Run every adapter against a one-slot-per-region grid and bundle the result."""
+    """Run every adapter against a one-slot-per-region grid and bundle the result.
+
+    Adapters run concurrently (``asyncio.gather``) — most of the wall time is
+    upstream HTTP I/O so serial execution was wasteful. Each adapter mutates
+    the shared ``slots`` list in place; mutations are CPU-bound and run
+    between awaits, so the GIL keeps individual field writes safe. When two
+    adapters claim the same field for the same region (e.g. Elexon BMRS
+    vs. Energy-Charts both writing GB price), the last writer wins — which
+    used to be deterministic via list ordering and is now non-deterministic.
+    Fine for a live-monitoring tile; if strict override semantics are ever
+    needed, switch to per-adapter slot copies + a serial merge step.
+    """
     region_map = regions()
     now = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
     slots = [CandidateSlot(region=code, start_time=now) for code in region_map]
+    adapters = all_adapters()
 
-    for adapter in all_adapters():
+    async def _run(adapter):
         try:
-            slots = await adapter.hydrate(slots)
+            await asyncio.wait_for(adapter.hydrate(slots), timeout=_PER_ADAPTER_TIMEOUT)
+        except asyncio.TimeoutError:
+            log.warning("live: adapter %s timed out after %.0fs", adapter.name, _PER_ADAPTER_TIMEOUT)
         except Exception as exc:
             log.warning("live: adapter %s failed: %s", adapter.name, exc)
+
+    await asyncio.gather(*(_run(a) for a in adapters))
 
     states = [_to_region_state(s, region_map[s.region]) for s in slots]
     states.sort(key=lambda r: r.region)

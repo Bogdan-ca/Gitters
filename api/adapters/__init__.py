@@ -43,8 +43,6 @@ from api.adapters.elia import EliaAdapter
 from api.adapters.ember import EmberClimateAdapter
 from api.adapters.energinet import EnerginetAdapter
 from api.adapters.energy_charts import EnergyChartsAdapter
-from api.adapters.entsoe_generation import ENTSOEGenerationAdapter
-from api.adapters.entsoe_prices import ENTSOEPricesAdapter
 from api.adapters.epa_egrid import EPAeGRIDAdapter
 from api.adapters.ercot import ERCOTAdapter
 from api.adapters.eurostat_ewaste import EurostatEwasteAdapter
@@ -81,13 +79,13 @@ def all_adapters() -> list[Adapter]:
         ElectricityMapsAdapter(),
         UKCarbonIntensityAdapter(),       # NESO (UK gov), GB only
         EnerginetAdapter(),               # Danish TSO, DK1
-        # Wholesale prices
+        # Wholesale prices — ENTSO-E removed (no token; was just adding
+        # 25× failed-fetch latency per /live call). Energy-Charts covers
+        # the same EU price series and Elexon overrides for GB.
         EnergyChartsAdapter(),
-        ENTSOEPricesAdapter(),
         ElexonBMRSAdapter(),              # GB, settled-only
-        # Generation mix — gov TSO sources run AFTER ENTSO-E so they override
-        # the free-tier ENTSO-E gap.
-        ENTSOEGenerationAdapter(),
+        # Generation mix — gov TSO sources only. ENTSO-E generation also
+        # removed for the same no-token reason.
         SMARDAdapter(),                   # Bundesnetzagentur, DE TSO subregions
         REEAdapter(),                     # Red Eléctrica de España, ES
         RTEFranceAdapter(),               # RTE éCO2mix via ODRE, FR

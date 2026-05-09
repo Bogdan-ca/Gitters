@@ -35,10 +35,15 @@ _sys.path.insert(0, str(Path(__file__).resolve().parent))
 import cache as disk_cache  # noqa: E402  (sibling module; Streamlit run as script)
 
 API_URL = os.getenv("GREENSHIFT_API", "http://localhost:8000")
-# Aggressive default — we have a disk fallback for every endpoint, so
-# blocking the UI for 8s per slow call is worse than serving stale.
-HTTP_TIMEOUT = 4.0
-SUSTAIN_TIMEOUT = 8.0  # /sustainability is the heavy one
+# Bumped from 4s → 10s after the API switched to parallel adapter
+# hydration: cold /live now usually returns in 2–6s, but the worst-case
+# adapter can still flirt with the per-adapter cap, so 10s leaves
+# headroom without locking the UI on a truly dead upstream.
+HTTP_TIMEOUT = 10.0
+SUSTAIN_TIMEOUT = 12.0  # /sustainability is the heavy one
+# One quick retry on transient timeouts/connection drops. Anything past
+# the second attempt is a real outage — fall through to the disk cache.
+HTTP_RETRY_DELAY = 0.4
 TEAMS = ["platform", "research", "data", "ml"]
 
 # Per-key staleness in seconds. Populated by ``fetch_*`` when serving from
@@ -82,6 +87,29 @@ def _record_timing(key: str, seconds: float) -> None:
 
 def last_timing(key: str) -> float | None:
     return _TIMINGS.get(key)
+
+
+# Per-key last error message. Captured in the ``fetch_*`` wrappers so the
+# diagnostics strip and the empty-regions fallback can render exactly what
+# went wrong instead of swallowing the failure behind a generic "no data"
+# warning. Cleared on the next successful fetch.
+_LAST_ERROR: dict[str, str] = {}
+
+
+def _record_error(key: str, exc: BaseException) -> None:
+    msg = (str(exc) or exc.__class__.__name__).strip()
+    _LAST_ERROR[key] = f"{exc.__class__.__name__}: {msg}"[:240]
+
+
+def last_error(key: str) -> str | None:
+    return _LAST_ERROR.get(key)
+
+
+def clear_failure(key: str) -> None:
+    """Wipe backoff + last-error state so the next fetch_* call actually retries
+    instead of short-circuiting through ``_in_backoff``."""
+    _FAILURE_AT.pop(key, None)
+    _LAST_ERROR.pop(key, None)
 
 # Carbon-intensity color ramp (gCO2/kWh -> RGB). Tuned so the eye reads
 # "very clean" as a saturated lime and "very dirty" as red, with amber in
@@ -733,6 +761,43 @@ def _client() -> httpx.Client:
     return httpx.Client(base_url=API_URL, timeout=HTTP_TIMEOUT)
 
 
+def _get_with_retry(
+    path: str,
+    *,
+    params: dict[str, Any] | None = None,
+    timeout: float | None = None,
+    attempts: int = 2,
+):
+    """GET ``path`` with a single retry on transient httpx errors.
+
+    Two attempts is the sweet spot for cold-cache /live: the first call
+    triggers adapter hydration in the API, the second hits the now-warm
+    in-process TTL cache and returns in ~50ms. Any third failure is a
+    real outage — we surface it and fall back to the disk cache.
+    """
+    import time as _t
+    last_exc: Exception | None = None
+    for attempt in range(attempts):
+        try:
+            with _client() as c:
+                kwargs: dict[str, Any] = {}
+                if params is not None:
+                    kwargs["params"] = params
+                if timeout is not None:
+                    kwargs["timeout"] = timeout
+                r = c.get(path, **kwargs)
+                r.raise_for_status()
+                return r.json()
+        except (httpx.TimeoutException, httpx.TransportError, httpx.HTTPStatusError) as exc:
+            last_exc = exc
+            if attempt + 1 < attempts:
+                _t.sleep(HTTP_RETRY_DELAY)
+                continue
+            raise
+    # Unreachable but mypy/pyright friendly
+    raise last_exc if last_exc else RuntimeError("unreachable")
+
+
 # Each ``_*_fresh`` helper is the actual upstream call and is wrapped in
 # ``@st.cache_data`` so within a hot Streamlit session we don't re-hit the
 # API on every rerun. On success we also persist the payload to disk via
@@ -746,10 +811,7 @@ def _client() -> httpx.Client:
 def _live_fresh() -> dict[str, Any]:
     import time as _t
     t0 = _t.monotonic()
-    with _client() as c:
-        r = c.get("/live", timeout=60.0)
-        r.raise_for_status()
-        data = r.json()
+    data = _get_with_retry("/live")
     _record_timing("live", _t.monotonic() - t0)
     disk_cache.save("live", data)
     return data
@@ -759,10 +821,7 @@ def _live_fresh() -> dict[str, Any]:
 def _sustainability_fresh() -> dict[str, Any]:
     import time as _t
     t0 = _t.monotonic()
-    with _client() as c:
-        r = c.get("/sustainability", timeout=SUSTAIN_TIMEOUT)
-        r.raise_for_status()
-        data = r.json()
+    data = _get_with_retry("/sustainability", timeout=SUSTAIN_TIMEOUT)
     _record_timing("sustainability", _t.monotonic() - t0)
     disk_cache.save("sustainability", data)
     return data
@@ -772,10 +831,7 @@ def _sustainability_fresh() -> dict[str, Any]:
 def _load_fresh() -> dict[str, Any]:
     import time as _t
     t0 = _t.monotonic()
-    with _client() as c:
-        r = c.get("/load")
-        r.raise_for_status()
-        data = r.json()
+    data = _get_with_retry("/load")
     _record_timing("load", _t.monotonic() - t0)
     disk_cache.save("load", data)
     return data
@@ -788,10 +844,7 @@ def _decisions_fresh(team: str | None, limit: int) -> list[dict[str, Any]]:
     params: dict[str, Any] = {"limit": limit}
     if team:
         params["team"] = team
-    with _client() as c:
-        r = c.get("/decisions", params=params)
-        r.raise_for_status()
-        data = r.json()
+    data = _get_with_retry("/decisions", params=params)
     _record_timing("decisions", _t.monotonic() - t0)
     disk_cache.save(f"decisions::{team or '_'}::{limit}", data)
     return data
@@ -813,9 +866,11 @@ def fetch_live() -> dict[str, Any] | None:
     try:
         result = _live_fresh()
         _STALENESS["live"] = None
+        _LAST_ERROR.pop("live", None)
         return result
-    except (httpx.HTTPError, Exception):
+    except (httpx.HTTPError, Exception) as exc:
         _mark_failure("live")
+        _record_error("live", exc)
         return _from_disk("live")
 
 
@@ -825,9 +880,11 @@ def fetch_sustainability() -> dict[str, Any] | None:
     try:
         result = _sustainability_fresh()
         _STALENESS["sustainability"] = None
+        _LAST_ERROR.pop("sustainability", None)
         return result
-    except (httpx.HTTPError, Exception):
+    except (httpx.HTTPError, Exception) as exc:
         _mark_failure("sustainability")
+        _record_error("sustainability", exc)
         return _from_disk("sustainability")
 
 
@@ -837,9 +894,11 @@ def fetch_load() -> dict[str, Any] | None:
     try:
         result = _load_fresh()
         _STALENESS["load"] = None
+        _LAST_ERROR.pop("load", None)
         return result
-    except (httpx.HTTPError, Exception):
+    except (httpx.HTTPError, Exception) as exc:
         _mark_failure("load")
+        _record_error("load", exc)
         return _from_disk("load")
 
 
@@ -856,35 +915,32 @@ def fetch_decisions(team: str | None = None, limit: int = 1) -> list[dict[str, A
 def fetch_budget(team: str) -> dict[str, Any] | None:
     key = f"budget::{team}"
     try:
-        with _client() as c:
-            r = c.get(f"/budgets/{team}")
-            r.raise_for_status()
-            data = r.json()
+        data = _get_with_retry(f"/budgets/{team}")
         disk_cache.save(key, data)
         _STALENESS[key] = None
+        _LAST_ERROR.pop(key, None)
         return data
-    except (httpx.HTTPError, Exception):
+    except (httpx.HTTPError, Exception) as exc:
+        _record_error(key, exc)
         return _from_disk(key)
 
 
 # Simulation endpoints — uncached because the user wants live counters.
 def fetch_simulation_state() -> dict[str, Any] | None:
     try:
-        with _client() as c:
-            r = c.get("/simulation/state")
-            r.raise_for_status()
-            return r.json()
-    except (httpx.HTTPError, Exception):
+        return _get_with_retry("/simulation/state")
+    except (httpx.HTTPError, Exception) as exc:
+        _record_error("simulation_state", exc)
         return None
 
 
 def fetch_simulation_pairs(hours: int = 6, limit: int = 50) -> dict[str, Any] | None:
     try:
-        with _client() as c:
-            r = c.get("/simulation/pairs", params={"hours": hours, "limit": limit})
-            r.raise_for_status()
-            return r.json()
-    except (httpx.HTTPError, Exception):
+        return _get_with_retry(
+            "/simulation/pairs", params={"hours": hours, "limit": limit}
+        )
+    except (httpx.HTTPError, Exception) as exc:
+        _record_error("simulation_pairs", exc)
         return None
 
 
@@ -1133,39 +1189,67 @@ bar = progress_container.progress(
     text=f"Refreshing {len(fetch_specs)} endpoints in parallel…",
 )
 
+# Per-key fetch state. We poll futures every ~0.3s instead of blocking on
+# ``as_completed`` so the progress text can tick the elapsed seconds for
+# in-flight calls — that's the difference between "still loading" (no
+# signal) and "/live ⏳ 4.2s" (clearly stuck on /live).
+fut_state: dict[str, dict[str, Any]] = {
+    k: {"started": _time.monotonic(), "done": False, "ok": False, "duration": None}
+    for k in fetch_specs
+}
+
+
+def _status_line() -> str:
+    parts = []
+    for k in fetch_specs:
+        s = fut_state[k]
+        if s["done"]:
+            mark = "✓" if s["ok"] else "✗"
+            parts.append(f"{mark} /{k} {s['duration']:.1f}s")
+        else:
+            elapsed = _time.monotonic() - s["started"]
+            parts.append(f"⏳ /{k} {elapsed:.1f}s")
+    return "  ·  ".join(parts)
+
+
 t_refresh_start = _time.monotonic()
 with ThreadPoolExecutor(max_workers=len(fetch_specs)) as ex:
     fut_to_key = {ex.submit(_safe_fetch, k, fn, ctx): k for k, fn in fetch_specs.items()}
     total = len(fut_to_key)
-    completed = 0
-    for fut in as_completed(fut_to_key):
-        key = fut_to_key[fut]
-        completed += 1
-        try:
-            results[key] = fut.result()
-        except Exception:
-            results[key] = None
-        # Surface timing in the bar text so user knows what each call cost.
-        t = last_timing(key)
-        t_str = f"{t:.1f}s" if t is not None else ("skipped (backoff)" if _in_backoff(key) else "failed")
-        pending = total - completed
-        bar.progress(
-            completed / total,
-            text=(
-                f"✓ /{key} {t_str}"
-                + (f"  ·  {pending} still loading…" if pending else "  ·  done")
-            ),
-        )
-        # Update top bar as soon as /live lands — gives an early data update.
-        if key == "live" and results[key] is not None:
+    while True:
+        completed = 0
+        live_just_landed = False
+        for fut, key in fut_to_key.items():
+            s = fut_state[key]
+            if s["done"]:
+                completed += 1
+                continue
+            if fut.done():
+                s["done"] = True
+                s["duration"] = _time.monotonic() - s["started"]
+                try:
+                    results[key] = fut.result()
+                    s["ok"] = results[key] is not None
+                except Exception as exc:
+                    results[key] = None
+                    s["ok"] = False
+                    _record_error(key, exc)
+                if key == "live":
+                    live_just_landed = True
+                completed += 1
+        bar.progress(completed / total, text=_status_line())
+        if live_just_landed and results.get("live") is not None:
             topbar_slot.markdown(
                 _topbar_html(
-                    results[key],
-                    refreshing=(pending > 0),
+                    results["live"],
+                    refreshing=(completed < total),
                     stale_age=None,
                 ),
                 unsafe_allow_html=True,
             )
+        if completed == total:
+            break
+        _time.sleep(0.3)
 
 t_refresh_total = _time.monotonic() - t_refresh_start
 
@@ -1183,10 +1267,65 @@ topbar_slot.markdown(
     unsafe_allow_html=True,
 )
 
-# Briefly hold the "done" state then dismiss the progress strip.
-bar.progress(1.0, text=f"Up to date · refreshed in {t_refresh_total:.1f}s")
-_time.sleep(0.25)
-progress_slot.empty()
+# Decide whether to keep the diagnostics strip up or dismiss it. Anything
+# that failed, was served from a stale disk cache, or took longer than ~2s
+# stays visible so the user can see exactly which call was the bottleneck.
+problems = [
+    k for k, s in fut_state.items()
+    if (not s["ok"]) or _STALENESS.get(k) or (s["duration"] and s["duration"] > 2.0)
+]
+if problems:
+    diag_rows = []
+    for k in fetch_specs:
+        s = fut_state[k]
+        dur = f"{s['duration']:.2f}s" if s["duration"] is not None else "—"
+        if s["ok"]:
+            stale = _STALENESS.get(k)
+            if stale:
+                tag = f"<span style='color:var(--acc-warn)'>cached · {_format_age(stale)} old</span>"
+            else:
+                tag = "<span style='color:var(--acc-clean)'>ok</span>"
+        else:
+            err = last_error(k) or ("backoff (skipped)" if _in_backoff(k) else "no response")
+            tag = f"<span style='color:var(--acc-alert)'>fail · {err}</span>"
+        diag_rows.append(
+            f"<div style='display:grid;grid-template-columns:120px 70px 1fr;"
+            f"gap:0.6rem;font-family:var(--mono);font-size:0.72rem;"
+            f"padding:0.25rem 0;border-bottom:1px dashed var(--line-soft);'>"
+            f"<span style='color:var(--text-2)'>/{k}</span>"
+            f"<span style='color:var(--text-3)'>{dur}</span>"
+            f"{tag}"
+            f"</div>"
+        )
+    progress_container.empty()
+    progress_container.markdown(
+        f"<div style='background:var(--bg-1);border:1px solid var(--line);"
+        f"border-radius:var(--r-md);padding:0.7rem 1rem;margin:0.4rem 0;'>"
+        f"<div style='font-family:var(--mono);font-size:0.66rem;letter-spacing:0.12em;"
+        f"text-transform:uppercase;color:var(--text-3);margin-bottom:0.4rem;'>"
+        f"Network diagnostics  ·  total {t_refresh_total:.1f}s"
+        f"</div>"
+        + "".join(diag_rows)
+        + "</div>",
+        unsafe_allow_html=True,
+    )
+    cols = progress_container.columns([1, 1, 6])
+    if cols[0].button("⟳ Retry slow calls", key="retry_diag"):
+        for k in problems:
+            clear_failure(k)
+        try:
+            _live_fresh.clear()
+            _load_fresh.clear()
+            _sustainability_fresh.clear()
+        except Exception:
+            pass
+        st.rerun()
+    if cols[1].button("Dismiss", key="dismiss_diag"):
+        progress_slot.empty()
+else:
+    bar.progress(1.0, text=f"Up to date · refreshed in {t_refresh_total:.1f}s")
+    _time.sleep(0.25)
+    progress_slot.empty()
 
 
 # ---------------------------------------------------------------------------
@@ -1208,6 +1347,75 @@ tab_sim, tab_grid, tab_sustain, tab_trace, tab_waterfall, tab_budget = st.tabs(
 # ===========================================================================
 # TAB 0: SIMULATION — side-by-side baseline LB vs GreenShift, live
 # ===========================================================================
+
+
+def _pipeline_card(pipeline: dict, color: str, header: str, sub: str) -> str:
+    """Render one scheduler's pipeline as an HTML card.
+
+    Used in two places: the "latest pair" comparison block, and the
+    per-job expanders in the live decision feed. Pulled to module scope
+    so the expander loop above its original definition can call it.
+    """
+    stages = pipeline.get("stages", []) or []
+    total_ms = pipeline.get("total_duration_ms", 0.0)
+    total_g = pipeline.get("total_co2_g", 0.0)
+    total_wh = pipeline.get("total_energy_wh", 0.0)
+    host_int = pipeline.get("host_intensity_g_per_kwh", 0.0)
+
+    stage_row_style = (
+        "display:grid;grid-template-columns:22px 1fr auto auto;"
+        "gap:0.6rem;padding:0.45rem 0;"
+        "border-bottom:1px dashed var(--line-soft);align-items:baseline;"
+    )
+    num_style = "color:var(--text-4);font-family:var(--mono);font-size:0.7rem;"
+    label_style = "font-family:var(--display);font-size:0.92rem;color:var(--text-1);font-weight:500;"
+    detail_style = "font-family:var(--mono);font-size:0.66rem;color:var(--text-3);margin-top:0.1rem;"
+    ms_style = "font-family:var(--mono);font-size:0.74rem;color:var(--text-2);font-feature-settings:'tnum';"
+    g_style = f"font-family:var(--mono);font-size:0.74rem;color:{color};font-feature-settings:'tnum';"
+
+    rows = "".join(
+        f'<div style="{stage_row_style}">'
+        f'<div style="{num_style}">{i+1:02d}</div>'
+        f'<div>'
+        f'<div style="{label_style}">{s.get("label", "?")}</div>'
+        f'<div style="{detail_style}">{s.get("detail", "")}</div>'
+        f'</div>'
+        f'<div style="{ms_style}">{s.get("duration_ms", 0):.1f} ms</div>'
+        f'<div style="{g_style}">{s.get("co2_g", 0):.4f} g</div>'
+        f'</div>'
+        for i, s in enumerate(stages)
+    )
+
+    card_style = (
+        "background:linear-gradient(180deg,var(--bg-1) 0%,var(--bg-2) 100%);"
+        f"border:1px solid var(--line);border-left:3px solid {color};"
+        "border-radius:6px;padding:0.95rem 1.1rem;"
+    )
+    head_style = "display:flex;justify-content:space-between;align-items:baseline;margin-bottom:0.7rem;"
+    eyebrow_style = "font-family:var(--mono);font-size:0.62rem;letter-spacing:0.22em;text-transform:uppercase;color:var(--text-3);"
+    sub_style = "font-family:var(--display);font-weight:700;font-size:1.15rem;color:var(--text-1);letter-spacing:-0.02em;"
+    total_label = "font-family:var(--mono);font-size:0.62rem;letter-spacing:0.18em;color:var(--text-3);"
+    total_value = f"font-family:var(--display);font-weight:700;font-size:1.05rem;color:{color};"
+    total_sub = "font-family:var(--mono);font-size:0.66rem;color:var(--text-3);"
+    host_style = "font-family:var(--mono);font-size:0.58rem;letter-spacing:0.16em;text-transform:uppercase;color:var(--text-4);margin-top:0.7rem;"
+
+    return (
+        f'<div style="{card_style}">'
+        f'<div style="{head_style}">'
+        f'<div>'
+        f'<div style="{eyebrow_style}">{header}</div>'
+        f'<div style="{sub_style}">{sub}</div>'
+        f'</div>'
+        f'<div style="text-align:right;">'
+        f'<div style="{total_label}">TOTAL</div>'
+        f'<div style="{total_value}">{total_g:.4f} g</div>'
+        f'<div style="{total_sub}">{total_wh*1000:.2f} mWh · {total_ms:.1f} ms</div>'
+        f'</div>'
+        f'</div>'
+        f'{rows}'
+        f'<div style="{host_style}">host grid · {host_int:.0f} gCO₂/kWh</div>'
+        f'</div>'
+    )
 
 
 @st.fragment(run_every=8.0)
@@ -1365,79 +1573,144 @@ def _simulation_panel() -> None:
             "twin-line chart will populate here."
         )
 
-    # ---- Paired decision stream ----------------------------------------
+    # ---- Paired decision stream — clickable per-job expanders ----------
     pairs_list = (sim_pairs or {}).get("pairs", []) or []
     if pairs_list:
+        # "Latest job arrived X ago" pulse — surfaces the live cadence
+        # without the user having to watch the chart twitch.
+        last_decided = pairs_list[0].get("decided_at") if pairs_list else None
+        last_age_label = "—"
+        if last_decided:
+            try:
+                last_dt = datetime.fromisoformat(last_decided.replace("Z", "+00:00"))
+                age_s = (datetime.now(timezone.utc) - last_dt).total_seconds()
+                last_age_label = (
+                    f"{int(age_s)}s ago" if age_s < 60 else
+                    f"{int(age_s/60)}m {int(age_s%60)}s ago"
+                )
+            except (ValueError, TypeError):
+                pass
+
         st.markdown(
-            textwrap.dedent("""
+            textwrap.dedent(f"""
             <div class="gs-section">
                 <div>
-                    <div class="gs-eyebrow">Most recent · paired decisions</div>
+                    <div class="gs-eyebrow">Most recent · paired decisions · click any job to inspect</div>
                     <h2>Where each scheduler <em>placed the job</em></h2>
                 </div>
-                <div class="gs-eyebrow">baseline → greenshift · gCO₂ saved</div>
+                <div class="gs-status">
+                    <span class="gs-pulse" style="background:{pulse_color};box-shadow:0 0 12px {pulse_color};"></span>
+                    <span>LATEST · {last_age_label}</span>
+                </div>
             </div>
             """).strip(),
             unsafe_allow_html=True,
         )
-        rows_html: list[str] = []
+
         for p in pairs_list[:14]:
             saved = p.get("saved_g", 0.0)
-            saved_class = (
-                "clean" if saved > 50 else
-                "warn" if saved < -1 else
-                ""
+            base_id = p.get("base_id", "")
+            base_region = p.get("baseline_region") or "—"
+            gs_region = p.get("greenshift_region") or "—"
+            base_g = p.get("baseline_g", 0)
+            gs_g = p.get("greenshift_g", 0)
+
+            # Per-row age — gives the feed a "live ticker" feel.
+            decided = p.get("decided_at") or ""
+            age_label = ""
+            if decided:
+                try:
+                    dt = datetime.fromisoformat(decided.replace("Z", "+00:00"))
+                    age_s = (datetime.now(timezone.utc) - dt).total_seconds()
+                    age_label = (
+                        f"{int(age_s)}s" if age_s < 60 else
+                        f"{int(age_s/60)}m" if age_s < 3600 else
+                        f"{int(age_s/3600)}h"
+                    )
+                except (ValueError, TypeError):
+                    pass
+
+            saved_arrow = "▼" if saved > 0 else ("▲" if saved < 0 else "·")
+            saved_color = (
+                "🟢" if saved > 50 else
+                "🔴" if saved < -1 else
+                "⚪"
             )
-            curt_flag = (
-                '<span class="gs-flag low" style="margin-left: 0.4rem;">CURTAIL</span>'
-                if p.get("curtailment") else ""
+            flags = []
+            if p.get("curtailment"):
+                flags.append("CURTAIL")
+            if p.get("negative_price"):
+                flags.append("NEG-PRICE")
+            flag_str = (" · " + " · ".join(flags)) if flags else ""
+
+            # Compact one-line label — Streamlit expanders only render plain
+            # text, but the layout "JOB · BASE→GS · saved · age" stays legible.
+            label = (
+                f"{saved_color}  {base_id}  ·  "
+                f"{base_region} → {gs_region}  ·  "
+                f"saved {saved:+,.0f} g  ·  "
+                f"{age_label} ago{flag_str}"
             )
-            neg_flag = (
-                '<span class="gs-flag neg" style="margin-left: 0.4rem;">NEG  PRICE</span>'
-                if p.get("negative_price") else ""
-            )
-            row_style = (
-                "border-bottom:1px solid var(--line-soft);padding:0.55rem 0;"
-                "display:grid;grid-template-columns:1.6fr 1fr 1fr 1fr auto;"
-                "gap:0.8rem;align-items:center;"
-            )
-            kpi_label = (
-                "font-family:var(--mono);font-size:0.62rem;"
-                "letter-spacing:0.18em;color:var(--text-3);"
-            )
-            kpi_value = (
-                "font-family:var(--display);font-size:1.05rem;font-weight:700;"
-            )
-            kpi_sub = (
-                "font-family:var(--mono);font-size:0.7rem;color:var(--text-2);"
-            )
-            rows_html.append(
-                f'<div class="gs-row" style="{row_style}">'
-                f'<div>'
-                f'<div style="font-family:var(--mono);font-size:0.66rem;letter-spacing:0.14em;color:var(--text-3);">JOB</div>'
-                f'<div style="font-family:var(--mono);font-size:0.78rem;color:var(--text-2);">{p.get("base_id", "")}</div>'
-                f'</div>'
-                f'<div>'
-                f'<div style="{kpi_label}">BASELINE</div>'
-                f'<div style="{kpi_value}color:var(--acc-warn);">{p.get("baseline_region") or "—"}</div>'
-                f'<div style="{kpi_sub}">{p.get("baseline_g", 0):,.0f} g</div>'
-                f'</div>'
-                f'<div>'
-                f'<div style="{kpi_label}">GREENSHIFT</div>'
-                f'<div style="{kpi_value}color:var(--acc-clean);">{p.get("greenshift_region") or "—"}</div>'
-                f'<div style="{kpi_sub}">{p.get("greenshift_g", 0):,.0f} g</div>'
-                f'</div>'
-                f'<div>'
-                f'<div style="{kpi_label}">SAVED</div>'
-                f'<div class="gs-v {saved_class}" style="font-family:var(--display);font-size:1.25rem;font-weight:800;">{saved:+,.0f} g</div>'
-                f'</div>'
-                f'<div>{curt_flag}{neg_flag}</div>'
-                f'</div>'
-            )
-        st.markdown(
-            f'<div style="margin-top: 0.8rem;">{"".join(rows_html)}</div>',
-            unsafe_allow_html=True,
-        )
+
+            with st.expander(label, expanded=False):
+                # Inline summary — cheaper render than the pipeline cards
+                # below, gives the user the gist without expanding deeper.
+                col_a, col_b, col_c = st.columns(3)
+                col_a.markdown(
+                    f'<div style="font-family:var(--mono);font-size:0.62rem;'
+                    f'letter-spacing:0.18em;color:var(--text-3);">BASELINE · '
+                    f'{(p.get("baseline_pipeline") or {}).get("strategy") or "source-pin"}</div>'
+                    f'<div style="font-family:var(--display);font-size:1.6rem;'
+                    f'font-weight:700;color:var(--acc-warn);">{base_region}</div>'
+                    f'<div style="font-family:var(--mono);font-size:0.74rem;'
+                    f'color:var(--text-2);">{base_g:,.1f} g CO₂</div>',
+                    unsafe_allow_html=True,
+                )
+                col_b.markdown(
+                    f'<div style="font-family:var(--mono);font-size:0.62rem;'
+                    f'letter-spacing:0.18em;color:var(--text-3);">GREENSHIFT</div>'
+                    f'<div style="font-family:var(--display);font-size:1.6rem;'
+                    f'font-weight:700;color:var(--acc-clean);">{gs_region}</div>'
+                    f'<div style="font-family:var(--mono);font-size:0.74rem;'
+                    f'color:var(--text-2);">{gs_g:,.1f} g CO₂</div>',
+                    unsafe_allow_html=True,
+                )
+                col_c.markdown(
+                    f'<div style="font-family:var(--mono);font-size:0.62rem;'
+                    f'letter-spacing:0.18em;color:var(--text-3);">SAVED</div>'
+                    f'<div style="font-family:var(--display);font-size:1.6rem;'
+                    f'font-weight:800;color:var(--acc-clean);">{saved:+,.0f} g</div>'
+                    f'<div style="font-family:var(--mono);font-size:0.74rem;'
+                    f'color:var(--text-2);">{(saved / base_g * 100) if base_g else 0:.1f}% reduction</div>',
+                    unsafe_allow_html=True,
+                )
+
+                # Pipeline cards — full per-job stage breakdown for both
+                # schedulers. Only render if the pair carries pipelines.
+                if p.get("baseline_pipeline") or p.get("greenshift_pipeline"):
+                    pcol_b, pcol_g = st.columns(2)
+                    if p.get("baseline_pipeline"):
+                        with pcol_b:
+                            st.markdown(
+                                _pipeline_card(
+                                    p["baseline_pipeline"],
+                                    "var(--acc-warn)",
+                                    "Baseline pipeline",
+                                    f"{base_region} · {base_g:,.0f} g emitted",
+                                ),
+                                unsafe_allow_html=True,
+                            )
+                    if p.get("greenshift_pipeline"):
+                        with pcol_g:
+                            st.markdown(
+                                _pipeline_card(
+                                    p["greenshift_pipeline"],
+                                    "var(--acc-clean)",
+                                    "GreenShift pipeline",
+                                    f"{gs_region} · {gs_g:,.0f} g emitted",
+                                ),
+                                unsafe_allow_html=True,
+                            )
 
     # ---- Pipeline overhead — what GreenShift itself burns to decide -----
     baseline_overhead_total = summary.get("baseline_overhead_total_g", 0.0)
@@ -1528,118 +1801,10 @@ def _simulation_panel() -> None:
         )
         st.plotly_chart(contrast_fig, use_container_width=True)
 
-    latest = pairs_list[0] if pairs_list else None
-    if latest and (latest.get("greenshift_pipeline") or latest.get("baseline_pipeline")):
-        st.markdown(
-            textwrap.dedent(f"""
-<div style="font-family:var(--mono);font-size:0.66rem;letter-spacing:0.18em;text-transform:uppercase;color:var(--text-3);margin:0.6rem 0 0.4rem 0;">latest pair · job <b style="color:var(--text-2);">{latest['base_id']}</b> · the actual steps the system ran</div>
-            """).strip(),
-            unsafe_allow_html=True,
-        )
-        col_b, col_g = st.columns(2)
-
-        def _pipeline_card(pipeline: dict, color: str, header: str, sub: str) -> str:
-            stages = pipeline.get("stages", []) or []
-            total_ms = pipeline.get("total_duration_ms", 0.0)
-            total_g = pipeline.get("total_co2_g", 0.0)
-            total_wh = pipeline.get("total_energy_wh", 0.0)
-            host_int = pipeline.get("host_intensity_g_per_kwh", 0.0)
-
-            stage_row_style = (
-                "display:grid;grid-template-columns:22px 1fr auto auto;"
-                "gap:0.6rem;padding:0.45rem 0;"
-                "border-bottom:1px dashed var(--line-soft);align-items:baseline;"
-            )
-            num_style = "color:var(--text-4);font-family:var(--mono);font-size:0.7rem;"
-            label_style = "font-family:var(--display);font-size:0.92rem;color:var(--text-1);font-weight:500;"
-            detail_style = "font-family:var(--mono);font-size:0.66rem;color:var(--text-3);margin-top:0.1rem;"
-            ms_style = "font-family:var(--mono);font-size:0.74rem;color:var(--text-2);font-feature-settings:'tnum';"
-            g_style = f"font-family:var(--mono);font-size:0.74rem;color:{color};font-feature-settings:'tnum';"
-
-            rows = "".join(
-                f'<div style="{stage_row_style}">'
-                f'<div style="{num_style}">{i+1:02d}</div>'
-                f'<div>'
-                f'<div style="{label_style}">{s.get("label", "?")}</div>'
-                f'<div style="{detail_style}">{s.get("detail", "")}</div>'
-                f'</div>'
-                f'<div style="{ms_style}">{s.get("duration_ms", 0):.1f} ms</div>'
-                f'<div style="{g_style}">{s.get("co2_g", 0):.4f} g</div>'
-                f'</div>'
-                for i, s in enumerate(stages)
-            )
-
-            card_style = (
-                "background:linear-gradient(180deg,var(--bg-1) 0%,var(--bg-2) 100%);"
-                f"border:1px solid var(--line);border-left:3px solid {color};"
-                "border-radius:6px;padding:0.95rem 1.1rem;"
-            )
-            head_style = (
-                "display:flex;justify-content:space-between;"
-                "align-items:baseline;margin-bottom:0.7rem;"
-            )
-            eyebrow_style = (
-                "font-family:var(--mono);font-size:0.62rem;"
-                "letter-spacing:0.22em;text-transform:uppercase;color:var(--text-3);"
-            )
-            sub_style = (
-                "font-family:var(--display);font-weight:700;"
-                "font-size:1.15rem;color:var(--text-1);letter-spacing:-0.02em;"
-            )
-            total_label = (
-                "font-family:var(--mono);font-size:0.62rem;"
-                "letter-spacing:0.18em;color:var(--text-3);"
-            )
-            total_value = (
-                f"font-family:var(--display);font-weight:700;font-size:1.05rem;color:{color};"
-            )
-            total_sub = "font-family:var(--mono);font-size:0.66rem;color:var(--text-3);"
-            host_style = (
-                "font-family:var(--mono);font-size:0.58rem;letter-spacing:0.16em;"
-                "text-transform:uppercase;color:var(--text-4);margin-top:0.7rem;"
-            )
-
-            return (
-                f'<div style="{card_style}">'
-                f'<div style="{head_style}">'
-                f'<div>'
-                f'<div style="{eyebrow_style}">{header}</div>'
-                f'<div style="{sub_style}">{sub}</div>'
-                f'</div>'
-                f'<div style="text-align:right;">'
-                f'<div style="{total_label}">TOTAL</div>'
-                f'<div style="{total_value}">{total_g:.4f} g</div>'
-                f'<div style="{total_sub}">{total_wh*1000:.2f} mWh · {total_ms:.1f} ms</div>'
-                f'</div>'
-                f'</div>'
-                f'{rows}'
-                f'<div style="{host_style}">host grid · {host_int:.0f} gCO₂/kWh</div>'
-                f'</div>'
-            )
-
-        with col_b:
-            if latest.get("baseline_pipeline"):
-                st.markdown(
-                    _pipeline_card(
-                        latest["baseline_pipeline"],
-                        "var(--acc-warn)",
-                        "Baseline LB pipeline",
-                        f"{latest['baseline_region']} · {latest['baseline_g']:,.0f} g emitted",
-                    ),
-                    unsafe_allow_html=True,
-                )
-        with col_g:
-            if latest.get("greenshift_pipeline"):
-                st.markdown(
-                    _pipeline_card(
-                        latest["greenshift_pipeline"],
-                        "var(--acc-clean)",
-                        "GreenShift pipeline",
-                        f"{latest['greenshift_region']} · {latest['greenshift_g']:,.0f} g emitted",
-                    ),
-                    unsafe_allow_html=True,
-                )
-
+    if pairs_list:
+        # Per-job pipelines now live inside each expander above. The
+        # methodology footer still adds context about how overhead is
+        # accounted, so it stays.
         method_box = (
             "font-family:var(--mono);font-size:0.7rem;color:var(--text-3);"
             "margin:0.7rem 0 1.2rem 0;padding:0.6rem 0.9rem;"
@@ -1707,10 +1872,130 @@ with tab_sim:
 
 with tab_grid:
     if not regions:
-        st.warning(
-            "No live data yet. Make sure the API is up at "
-            f"`{API_URL}` and that `GET /live` returns regions."
+        # Empty regions means /live either returned nothing or fell back to
+        # an empty disk cache. Surface the actual cause (last error, in-flight
+        # timing, backoff window) so the user doesn't have to dig through
+        # logs to figure out why the map is blank.
+        live_err = last_error("live")
+        live_t = last_timing("live")
+        in_bo = _in_backoff("live")
+        bo_remaining = None
+        if in_bo:
+            bo_remaining = max(
+                0.0, BACKOFF_SECONDS - (_time.time() - _FAILURE_AT.get("live", 0))
+            )
+
+        st.markdown(
+            textwrap.dedent(f"""
+            <div style="background:var(--bg-1);border:1px solid var(--line);
+                 border-radius:var(--r-lg);padding:1.4rem 1.6rem;margin:1rem 0;">
+                <div style="font-family:var(--mono);font-size:0.7rem;letter-spacing:0.14em;
+                     text-transform:uppercase;color:var(--acc-alert);margin-bottom:0.5rem;">
+                    Live grid feed unavailable
+                </div>
+                <div style="font-family:var(--display);font-size:1.45rem;font-weight:600;
+                     color:var(--text-1);margin-bottom:0.4rem;">
+                    No regions in <code style="font-family:var(--mono);font-size:0.95rem;">GET /live</code>
+                </div>
+                <div style="color:var(--text-2);font-size:0.92rem;line-height:1.55;">
+                    The dashboard polls <code style="font-family:var(--mono)">{API_URL}</code> for the
+                    grid map. <code style="font-family:var(--mono)">/live</code> fans out to every
+                    upstream adapter (Electricity Maps, ENTSO-E, EIA, weather, prices, …) on a
+                    cold cache, so the first call after the API boots can take 10–30 s.
+                </div>
+            </div>
+            """).strip(),
+            unsafe_allow_html=True,
         )
+
+        rows = []
+        for k in ("live", "load", "sustainability"):
+            t = last_timing(k)
+            err = last_error(k)
+            stale = _STALENESS.get(k)
+            if err:
+                status_html = (
+                    f"<span style='color:var(--acc-alert)'>fail</span> "
+                    f"<span style='color:var(--text-3)'>{err}</span>"
+                )
+            elif _in_backoff(k):
+                status_html = (
+                    f"<span style='color:var(--acc-warn)'>backoff</span> "
+                    f"<span style='color:var(--text-3)'>retry in "
+                    f"{max(0.0, BACKOFF_SECONDS - (_time.time() - _FAILURE_AT.get(k, 0))):.0f}s</span>"
+                )
+            elif stale:
+                status_html = (
+                    f"<span style='color:var(--acc-warn)'>cached</span> "
+                    f"<span style='color:var(--text-3)'>{_format_age(stale)} old</span>"
+                )
+            elif t is not None:
+                status_html = f"<span style='color:var(--acc-clean)'>ok</span>"
+            else:
+                status_html = f"<span style='color:var(--text-3)'>not yet called</span>"
+            dur = f"{t:.2f}s" if t is not None else "—"
+            rows.append(
+                f"<div style='display:grid;grid-template-columns:140px 80px 1fr;"
+                f"gap:0.8rem;padding:0.5rem 0;border-bottom:1px dashed var(--line-soft);"
+                f"font-family:var(--mono);font-size:0.78rem;align-items:baseline;'>"
+                f"<span style='color:var(--text-1);font-weight:500'>/{k}</span>"
+                f"<span style='color:var(--text-2)'>{dur}</span>"
+                f"<span>{status_html}</span>"
+                f"</div>"
+            )
+
+        st.markdown(
+            f"<div style='background:var(--bg-1);border:1px solid var(--line);"
+            f"border-radius:var(--r-md);padding:1rem 1.2rem;margin-bottom:1rem;'>"
+            f"<div style='font-family:var(--mono);font-size:0.66rem;letter-spacing:0.14em;"
+            f"text-transform:uppercase;color:var(--text-3);margin-bottom:0.5rem;'>"
+            f"Endpoint health"
+            f"</div>"
+            + "".join(rows)
+            + "</div>",
+            unsafe_allow_html=True,
+        )
+
+        retry_cols = st.columns([1, 1, 1, 4])
+        if retry_cols[0].button("⟳ Retry /live now", key="retry_live_grid"):
+            clear_failure("live")
+            try:
+                _live_fresh.clear()
+            except Exception:
+                pass
+            st.rerun()
+        if retry_cols[1].button("⟳ Retry all", key="retry_all_grid"):
+            for k in ("live", "load", "sustainability"):
+                clear_failure(k)
+            for fn in (_live_fresh, _load_fresh, _sustainability_fresh):
+                try:
+                    fn.clear()
+                except Exception:
+                    pass
+            st.rerun()
+        if bo_remaining is not None and bo_remaining > 0:
+            retry_cols[2].markdown(
+                f"<div style='font-family:var(--mono);font-size:0.7rem;color:var(--text-3);"
+                f"padding-top:0.45rem;'>auto-retry in {bo_remaining:.0f}s</div>",
+                unsafe_allow_html=True,
+            )
+
+        with st.expander("Diagnostic detail", expanded=False):
+            st.markdown(
+                f"- **API URL:** `{API_URL}`\n"
+                f"- **HTTP timeout:** `/live` {HTTP_TIMEOUT}s · `/sustainability` {SUSTAIN_TIMEOUT}s\n"
+                f"- **Backoff window:** {BACKOFF_SECONDS:.0f}s after each failure\n"
+                f"- **Last `/live` duration:** "
+                f"{f'{live_t:.2f}s' if live_t is not None else 'never completed'}\n"
+                f"- **Last `/live` error:** "
+                f"`{live_err}`" if live_err else "- **Last `/live` error:** _none captured_"
+            )
+            st.caption(
+                "Tip: `curl -m 30 " + API_URL + "/live` from your terminal — if that also "
+                "hangs, the API process is the bottleneck (likely an upstream adapter "
+                "blocking on a slow remote call). Check the API log for "
+                "`live: adapter <name> failed: …` lines."
+            )
     else:
         # ---- KPI strip --------------------------------------------------
         cleanest = min(regions, key=lambda r: r["intensity_g_per_kwh"])
