@@ -10,8 +10,16 @@ from datetime import datetime
 
 from fastapi import FastAPI, HTTPException, Query
 
-from api import budget, decisions, load, orchestrator
-from api.contracts import BudgetStatus, Decision, JobManifest
+from api import budget, decisions, live, load, orchestrator, sustainability
+from api.contracts import (
+    BudgetStatus,
+    Decision,
+    JobManifest,
+    LiveRegionState,
+    LiveSnapshot,
+    SustainabilityRegionState,
+    SustainabilitySnapshot,
+)
 from api.db.connection import connect, init_db
 
 
@@ -74,3 +82,37 @@ async def get_load() -> dict:
         "total_capacity": total_capacity,
         "fleet_utilization": (total_active / total_capacity) if total_capacity else 0.0,
     }
+
+
+# Live energy-map snapshot. Hydrates one slot per region for the current
+# floor-hour through every adapter, then returns the populated state. A 60s
+# in-memory cache absorbs dashboard polling; per-adapter SQLite caches
+# absorb longer horizons. Map renderers can plot ``lat`` / ``lng`` directly.
+@app.get("/live", response_model=LiveSnapshot)
+async def live_snapshot() -> LiveSnapshot:
+    return await live.snapshot()
+
+
+@app.get("/live/{region}", response_model=LiveRegionState)
+async def live_region(region: str) -> LiveRegionState:
+    state = await live.snapshot_one(region)
+    if state is None:
+        raise HTTPException(status_code=404, detail=f"unknown region: {region}")
+    return state
+
+
+# Per-region sustainability projection — water, carbon, electricity, embodied,
+# e-waste, air quality, community, regulatory + operator badges. Aggregates
+# ~40 government, agency, NGO, and operator data sources via the same adapter
+# pipeline that powers /live.
+@app.get("/sustainability", response_model=SustainabilitySnapshot)
+async def sustainability_snapshot() -> SustainabilitySnapshot:
+    return await sustainability.snapshot()
+
+
+@app.get("/sustainability/{region}", response_model=SustainabilityRegionState)
+async def sustainability_region(region: str) -> SustainabilityRegionState:
+    state = await sustainability.snapshot_one(region)
+    if state is None:
+        raise HTTPException(status_code=404, detail=f"unknown region: {region}")
+    return state

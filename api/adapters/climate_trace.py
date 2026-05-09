@@ -36,14 +36,32 @@ log = logging.getLogger("greenshift.adapter.climate_trace")
 CT_BASE = "https://api.climatetrace.org/v6/country/emissions"
 _TTL = 86400  # 1 day — annual data, refresh daily
 
-# Region → ISO-3 mapping for the zones currently in regions.json.
+# Region → ISO-3 mapping. Multiple grid zones inside the same country share
+# the same national inventory (Italy-North → ITA, all US BAs → USA, every
+# Norwegian price area → NOR, etc).
 _REGION_TO_ISO3: dict[str, str] = {
+    # EU
     "DE": "DEU",
     "DK1": "DNK",
     "ES": "ESP",
     "RO": "ROU",
     "FR": "FRA",
     "GB": "GBR",
+    "NL": "NLD",
+    "BE": "BEL",
+    "AT": "AUT",
+    "PT": "PRT",
+    "IT-NORD": "ITA",
+    "PL": "POL",
+    "SE3": "SWE",
+    "FI": "FIN",
+    "NO2": "NOR",
+    # US — all BAs share the national inventory.
+    "US-CAL": "USA",
+    "US-TEX": "USA",
+    "US-NY": "USA",
+    "US-MIDA": "USA",
+    "US-NW": "USA",
 }
 
 # Sector identifiers Climate TRACE uses for power generation. We accept a

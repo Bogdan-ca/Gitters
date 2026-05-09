@@ -54,6 +54,10 @@ _TTL = 1800  # 30 minutes — Elexon refreshes after each settlement period
 # rate is good enough. Refresh manually if the £/€ pair drifts > 5%.
 _GBP_TO_EUR: float = 1.17
 
+# Match EnergyChartsAdapter — flag prices below this as "low" so the
+# curtailment_only / negative_price modes treat them consistently.
+_LOW_PRICE_EUR_MWH: float = 5.0
+
 
 def _hour_key(dt: datetime) -> str:
     base = dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
@@ -149,6 +153,8 @@ class ElexonBMRSAdapter:
             s.system_price_eur_per_mwh = price
             if price < 0:
                 s.is_negative_price = True
+            if price < _LOW_PRICE_EUR_MWH:
+                s.is_low_price = True
             # Only fill day_ahead_price if no other adapter has set it. In
             # practice Energy-Charts has no GB zone, so GB slots end up
             # populated from this adapter.

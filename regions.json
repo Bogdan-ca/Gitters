@@ -1,8 +1,23 @@
 {
-  "DE":  {"emaps": "DE",     "entsoe_eic": "10Y1001A1001A83F", "lat": 52.52, "lng": 13.40, "aws_region": "eu-central-1", "azure_region": "germanywestcentral", "display_name": "Germany"},
-  "DK1": {"emaps": "DK-DK1", "entsoe_eic": "10YDK-1--------W", "lat": 56.16, "lng": 10.20, "aws_region": "eu-north-1",   "azure_region": "swedencentral",       "display_name": "Denmark West"},
-  "ES":  {"emaps": "ES",     "entsoe_eic": "10YES-REE------0", "lat": 40.42, "lng": -3.70, "aws_region": "eu-south-2",   "azure_region": "spaincentral",        "display_name": "Spain"},
-  "RO":  {"emaps": "RO",     "entsoe_eic": "10YRO-TEL------P", "lat": 44.43, "lng": 26.10, "aws_region": "eu-central-1", "azure_region": "germanywestcentral", "display_name": "Romania"},
-  "FR":  {"emaps": "FR",     "entsoe_eic": "10YFR-RTE------C", "lat": 48.85, "lng":  2.35, "aws_region": "eu-west-3",    "azure_region": "francecentral",       "display_name": "France"},
-  "GB":  {"emaps": "GB",     "entsoe_eic": "10YGB----------A", "lat": 51.51, "lng": -0.13, "aws_region": "eu-west-2",    "azure_region": "uksouth",             "display_name": "Great Britain"}
+  "DE":      {"emaps": "DE",        "entsoe_eic": "10Y1001A1001A83F", "lat": 52.52,  "lng":  13.40,  "aws_region": "eu-central-1",  "azure_region": "germanywestcentral", "display_name": "Germany"},
+  "DK1":     {"emaps": "DK-DK1",    "entsoe_eic": "10YDK-1--------W", "lat": 56.16,  "lng":  10.20,  "aws_region": "eu-north-1",    "azure_region": "swedencentral",       "display_name": "Denmark West"},
+  "ES":      {"emaps": "ES",        "entsoe_eic": "10YES-REE------0", "lat": 40.42,  "lng":  -3.70,  "aws_region": "eu-south-2",    "azure_region": "spaincentral",        "display_name": "Spain"},
+  "RO":      {"emaps": "RO",        "entsoe_eic": "10YRO-TEL------P", "lat": 44.43,  "lng":  26.10,  "aws_region": "eu-central-1",  "azure_region": "germanywestcentral", "display_name": "Romania"},
+  "FR":      {"emaps": "FR",        "entsoe_eic": "10YFR-RTE------C", "lat": 48.85,  "lng":   2.35,  "aws_region": "eu-west-3",     "azure_region": "francecentral",       "display_name": "France"},
+  "GB":      {"emaps": "GB",        "entsoe_eic": "10YGB----------A", "lat": 51.51,  "lng":  -0.13,  "aws_region": "eu-west-2",     "azure_region": "uksouth",             "display_name": "Great Britain"},
+  "NL":      {"emaps": "NL",        "entsoe_eic": "10YNL----------L", "lat": 52.37,  "lng":   4.90,  "aws_region": "eu-west-1",     "azure_region": "westeurope",          "display_name": "Netherlands"},
+  "BE":      {"emaps": "BE",        "entsoe_eic": "10YBE----------2", "lat": 50.85,  "lng":   4.35,  "aws_region": "eu-west-1",     "azure_region": "westeurope",          "display_name": "Belgium"},
+  "AT":      {"emaps": "AT",        "entsoe_eic": "10YAT-APG------L", "lat": 48.21,  "lng":  16.37,  "aws_region": "eu-central-1",  "azure_region": "germanywestcentral", "display_name": "Austria"},
+  "PT":      {"emaps": "PT",        "entsoe_eic": "10YPT-REN------W", "lat": 38.72,  "lng":  -9.14,  "aws_region": "eu-south-2",    "azure_region": "spaincentral",        "display_name": "Portugal"},
+  "IT-NORD": {"emaps": "IT-NO",     "entsoe_eic": "10Y1001A1001A73I", "lat": 45.46,  "lng":   9.19,  "aws_region": "eu-south-1",    "azure_region": "italynorth",          "display_name": "Italy North"},
+  "PL":      {"emaps": "PL",        "entsoe_eic": "10YPL-AREA-----S", "lat": 52.23,  "lng":  21.01,  "aws_region": "eu-central-1",  "azure_region": "polandcentral",       "display_name": "Poland"},
+  "SE3":     {"emaps": "SE-SE3",    "entsoe_eic": "10Y1001A1001A46L", "lat": 59.33,  "lng":  18.07,  "aws_region": "eu-north-1",    "azure_region": "swedencentral",       "display_name": "Sweden Central (SE3)"},
+  "FI":      {"emaps": "FI",        "entsoe_eic": "10YFI-1--------U", "lat": 60.17,  "lng":  24.94,  "aws_region": "eu-north-1",    "azure_region": "swedencentral",       "display_name": "Finland"},
+  "NO2":     {"emaps": "NO-NO2",    "entsoe_eic": "10YNO-2--------T", "lat": 58.97,  "lng":   5.73,  "aws_region": "eu-north-1",    "azure_region": "norwayeast",          "display_name": "Norway South (NO2)"},
+
+  "US-CAL":  {"emaps": "US-CAL-CISO", "entsoe_eic": "",               "lat": 36.78,  "lng": -119.42, "aws_region": "us-west-1",     "azure_region": "westus",              "display_name": "US California (CAISO)",          "eia_respondent": "CISO"},
+  "US-TEX":  {"emaps": "US-TEX-ERCO", "entsoe_eic": "",               "lat": 31.97,  "lng":  -99.90, "aws_region": "us-east-2",     "azure_region": "southcentralus",      "display_name": "US Texas (ERCOT)",                "eia_respondent": "ERCO"},
+  "US-NY":   {"emaps": "US-NY-NYIS",  "entsoe_eic": "",               "lat": 40.71,  "lng":  -74.00, "aws_region": "us-east-1",     "azure_region": "eastus",              "display_name": "US New York (NYISO)",             "eia_respondent": "NYIS"},
+  "US-MIDA": {"emaps": "US-MIDA-PJM", "entsoe_eic": "",               "lat": 39.95,  "lng":  -75.16, "aws_region": "us-east-1",     "azure_region": "eastus",              "display_name": "US Mid-Atlantic (PJM)",           "eia_respondent": "PJM"},
+  "US-NW":   {"emaps": "US-NW-BPAT",  "entsoe_eic": "",               "lat": 45.52,  "lng": -122.68, "aws_region": "us-west-2",     "azure_region": "westus2",             "display_name": "US Pacific Northwest (BPA)",      "eia_respondent": "BPAT"}
 }

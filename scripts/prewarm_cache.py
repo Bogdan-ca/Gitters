@@ -38,6 +38,13 @@ def _populated(adapter_name: str, slots: list[CandidateSlot]) -> int:
         return sum(1 for s in slots if s.intensity_source == "electricitymaps")
     if adapter_name == "uk_carbon_intensity":
         return sum(1 for s in slots if s.intensity_source == "uk_carbon_intensity")
+    if adapter_name == "energinet":
+        return sum(1 for s in slots if s.intensity_source == "energinet")
+    if adapter_name == "rte_eco2mix":
+        return sum(1 for s in slots if s.intensity_source == "rte_eco2mix")
+    if adapter_name == "ree_spain":
+        # REE writes only generation MW, not intensity — use total_generation_mw.
+        return sum(1 for s in slots if s.region == "ES" and s.total_generation_mw > 0)
     if adapter_name in ("energy_charts", "entsoe_prices"):
         return sum(1 for s in slots if s.day_ahead_price_eur_per_mwh != 0.0 or s.is_negative_price)
     if adapter_name == "elexon_bmrs":
@@ -58,10 +65,14 @@ def _populated(adapter_name: str, slots: list[CandidateSlot]) -> int:
         return sum(1 for s in slots if s.gpu_provider == adapter_name)
     if adapter_name == "open_meteo":
         return sum(1 for s in slots if s.wind_speed_ms is not None or s.cloud_cover_pct is not None)
-    if adapter_name in ("visual_crossing", "openweathermap", "tomorrow_io"):
+    if adapter_name in ("visual_crossing", "openweathermap", "tomorrow_io", "nasa_power"):
         return sum(1 for s in slots if s.weather_source == adapter_name)
     if adapter_name == "eia":
-        return 0  # forward-compat no-op until a US region is added
+        return sum(1 for s in slots if s.intensity_source == "eia")
+    if adapter_name == "caiso":
+        return sum(1 for s in slots if s.intensity_source == "caiso")
+    if adapter_name == "statnett":
+        return sum(1 for s in slots if s.intensity_source == "statnett")
     return 0
 
 

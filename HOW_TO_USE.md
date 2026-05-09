@@ -19,10 +19,22 @@ streamlit run dashboard/app.py --server.port 8501
 ```
 
 With no keys at all, you still get **carbon intensity** (UK CI for GB,
-fallback constant for EU zones), **prices** (Energy-Charts.info for the
-five EU zones, Elexon for GB), **weather** (Open-Meteo for all six zones),
+Energinet for DK1, RTE éCO2mix for FR, CAISO for US-CAL, Statnett for NO2,
+fallback constant for the rest), **prices** (Energy-Charts.info for the
+EU zones, Elexon for GB), **weather** (Open-Meteo for every region),
 **Azure cloud pricing**, and **AWS on-demand pricing**. The LLM falls
 through to the templated explanation.
+
+**Regions covered (`regions.json`):**
+
+| Group | Regions |
+|---|---|
+| EU (no auth) | `DE`, `DK1`, `ES`, `FR`, `GB`, `RO`, `NL`, `BE`, `AT`, `PT`, `IT-NORD`, `PL`, `SE3`, `FI`, `NO2` |
+| US (EIA key) | `US-CAL` (CAISO), `US-TEX` (ERCOT), `US-NY` (NYISO), `US-MIDA` (PJM), `US-NW` (BPA) |
+
+`US-CAL` also works without an EIA key thanks to the no-auth CAISO
+adapter; `NO2` keeps a hydro-floor intensity from Statnett even when
+ElectricityMaps' forecast window doesn't reach it.
 
 ---
 
@@ -82,6 +94,65 @@ German subregion (50Hertz / Amprion / TenneT / TransnetBW) generation context.
   ```
 - **Populates** (DE only): `subregion_intensity` dict.
 
+### Energinet — `api/adapters/energinet.py`
+Danish state-owned TSO. **5-minute granularity actual + forecast CO₂ intensity** for DK1. Overrides the ElectricityMaps free-tier fallback (which returns 350 g/kWh constant for non-primary zones).
+- **Auth:** none. CC-BY 4.0 via Energinet Open Data Service.
+- **Smoke test:**
+  ```bash
+  curl 'https://api.energidataservice.dk/dataset/CO2EmisProg?filter={"PriceArea":["DK1"]}&limit=2'
+  ```
+- **Populates** (DK1 only): `intensity_g_per_kwh`, `intensity_source = "energinet"`. Forecast for future hours, actual for past hours.
+
+### RTE éCO2mix (via ODRE) — `api/adapters/rte_france.py`
+French state-owned TSO. 15-minute French national grid mix + CO₂ intensity, published via Open Data Réseaux-Énergies / opendatasoft.
+- **Auth:** none. CC-BY 2.0.
+- **Smoke test:**
+  ```bash
+  curl 'https://odre.opendatasoft.com/api/explore/v2.1/catalog/datasets/eco2mix-national-tr/records?limit=2&order_by=date_heure%20desc'
+  ```
+- **Populates** (FR only): `intensity_g_per_kwh` (from `taux_co2`), `intensity_source = "rte_eco2mix"`, `wind_mw`, `solar_mw`, `nuclear_mw`, `fossil_mw`, `total_generation_mw`. Real-time/historical only — no forecast (the éCO2mix product is built on settled measurements).
+
+### REE Spain (Red Eléctrica) — `api/adapters/ree_spain.py`
+Spanish state-owned TSO. Generation by technology for the peninsular system. The API is famously flaky and returns 400s frequently — the adapter falls through `time_trunc=hour` → `time_trunc=day` → silent-skip.
+- **Auth:** none.
+- **Smoke test:**
+  ```bash
+  curl 'https://apidatos.ree.es/en/datos/generacion/estructura-generacion?start_date=2026-05-08T00:00&end_date=2026-05-08T23:59&time_trunc=day&geo_limit=peninsular&geo_ids=8741'
+  ```
+- **Populates** (ES only): generation-mix MW fields. ENTSO-E generation wins on conflict (REE only fills when fields are still 0.0).
+
+### NASA POWER — `api/adapters/nasa_power.py`
+NASA Langley's global solar/meteorological reanalysis. Tail-fallback for weather: when Open-Meteo, Visual Crossing, OpenWeatherMap, and Tomorrow.io have all missed, NASA POWER fills with the **median across the past 7 days at the same hour-of-day** (climatological backup) for any future slot, or the actual hourly value for past slots.
+- **Auth:** none.
+- **Smoke test:**
+  ```bash
+  curl 'https://power.larc.nasa.gov/api/temporal/hourly/point?parameters=ALLSKY_SFC_SW_DWN,WS10M&start=20260501&end=20260502&latitude=52.52&longitude=13.40&community=RE&format=JSON'
+  ```
+- **Populates** (any region, only fields still empty): `solar_ghi_w_m2`, `wind_speed_ms`, `cloud_cover_pct`, `weather_source = "nasa_power"`. Note: returns -999 sentinel for unavailable hours; the adapter filters those.
+
+### CAISO Today's Outlook — `api/adapters/caiso.py`
+California ISO public 5-minute fuel-mix CSV. **No auth, no signup.** Used
+as the no-auth backstop for `US-CAL` so California still gets real carbon
+intensity even without an EIA key. Falls back to `intensity_source = "eia"`
+when EIA has already populated the slot (EIA's BA-wide data wins).
+- **Auth:** none.
+- **Smoke test:**
+  ```bash
+  curl 'https://www.caiso.com/outlook/current/fuelsource.csv' | head -3
+  ```
+- **Populates** (US-CAL only): `intensity_g_per_kwh`, `intensity_source = "caiso"`, `wind_mw`, `solar_mw`, `nuclear_mw`, `fossil_mw`, `total_generation_mw`, `fossil_pct`. Carbon intensity computed as fuel-mix × eGRID emission factors.
+
+### Statnett driftsdata — `api/adapters/statnett.py`
+Norwegian state-owned TSO public daily aggregate. Provides a hydro-floor
+intensity (35 g CO₂/kWh) for `NO2` so Norway doesn't fall back to the
+default 350 g/kWh for hours beyond the ElectricityMaps forecast window.
+- **Auth:** none.
+- **Smoke test:**
+  ```bash
+  curl 'https://driftsdata.statnett.no/restapi/ProductionConsumption/GetData' | head -c 300
+  ```
+- **Populates** (NO2 only): `intensity_g_per_kwh = 35`, `intensity_source = "statnett"`, `total_generation_mw` from latest national daily MWh scaled to NO2's typical 30% share. Only fills when no real source has populated intensity.
+
 ### Climate TRACE — `api/adapters/climate_trace.py`
 Static annual emissions inventory by country (electricity sector).
 - **Auth:** none. Free, CC-BY 4.0.
@@ -111,9 +182,18 @@ Reference numeric carbon intensity for one chosen EU zone.
 - **Populates:** `intensity_g_per_kwh`, `fossil_pct`, `intensity_source`.
 
 ### EIA v2 — `api/adapters/eia.py`
-US grid context. Stub-wired; today GreenShift has no US zone in `regions.json`.
+US Department of Energy hourly Balancing Authority data. Covers all five
+US regions in `regions.json` (CAISO, ERCOT, NYISO, PJM, BPA) — populates
+hourly generation by fuel type, computes carbon intensity from a fuel-mix
+× eGRID emission-factor weighting (coal ~960, gas ~440, oil ~720,
+hydro/wind/solar/nuclear 0, "other" ~600 g CO₂/kWh).
 - **Signup:** https://www.eia.gov/opendata/register.php  (instant by email)
 - **Env:** `EIA_API_KEY`.
+- **Smoke test:**
+  ```bash
+  curl "https://api.eia.gov/v2/electricity/rto/fuel-type-data/data/?api_key=$EIA_API_KEY&frequency=hourly&data[0]=value&facets[respondent][]=CISO&length=10"
+  ```
+- **Populates** (US-CAL / US-TEX / US-NY / US-MIDA / US-NW): `intensity_g_per_kwh`, `intensity_source = "eia"`, `fossil_pct`, `wind_mw`, `solar_mw`, `nuclear_mw`, `fossil_mw`, `total_generation_mw`. Future hours broadcast the latest observed mix forward (capped at 48h to avoid disguising stale data).
 
 ### Visual Crossing — `api/adapters/visual_crossing.py`
 Weather backup with solar radiation. 1k records/day.
@@ -188,6 +268,61 @@ failover, no credit card anywhere.
 
 ---
 
+## Live energy-map endpoint — `GET /live`
+
+Real-time current-hour snapshot across every region. One request hydrates a
+single `(region, current floor-hour)` slot per region through every adapter
+and bundles the result. A 60-second in-memory cache absorbs dashboard
+polling; per-adapter SQLite caches absorb longer horizons.
+
+```bash
+curl http://localhost:8000/live | jq
+```
+
+Response shape (truncated):
+
+```json
+{
+  "fetched_at": "2026-05-09T17:03:45.788673+00:00",
+  "regions": [
+    {
+      "region": "DE",
+      "display_name": "Germany",
+      "lat": 52.52, "lng": 13.40,
+      "as_of": "2026-05-09T17:00:00+00:00",
+      "intensity_g_per_kwh": 347.0,
+      "intensity_source": "electricitymaps",
+      "fossil_pct": 0.0,
+      "day_ahead_price_eur_per_mwh": 126.94,
+      "is_negative_price": false,
+      "renewable_share_pct": 0.0,
+      "wind_speed_ms": 2.06,
+      "weather_source": "open_meteo",
+      "spot_price_usd_per_hour": 0.0712
+    },
+    { "region": "DK1", "intensity_source": "energinet", "intensity_g_per_kwh": 174.2, ... },
+    { "region": "FR", "intensity_source": "electricitymaps", "intensity_g_per_kwh": 22.0, ... },
+    { "region": "GB", "intensity_source": "uk_carbon_intensity", "intensity_index": "moderate", ... }
+  ]
+}
+```
+
+Single-region projection:
+```bash
+curl http://localhost:8000/live/GB | jq
+```
+
+The shape is purpose-built for map renderers — `lat` / `lng` /
+`display_name` are inline so a Leaflet / Mapbox / pydeck layer can read
+the response directly without joining a region table. `renewable_share_pct`
+is pre-computed for the color ramp; `intensity_index` (only set for GB)
+gives you the categorical NESO grading.
+
+`/live` honors `.env` automatically — `python-dotenv` is loaded at package
+import, so any key set in `.env` (`ELECTRICITYMAPS_TOKEN`, etc.) takes
+effect immediately. With no keys at all the endpoint still returns the
+six regions, just with more `intensity_source: "fallback"` rows.
+
 ## How a request flows through the stack
 
 1. `POST /jobs` with a `JobManifest`.
@@ -197,11 +332,17 @@ failover, no credit card anywhere.
    ```
    ElectricityMaps
    UK Carbon Intensity (only mutates GB)
+   Energinet (only mutates DK1)
    EnergyCharts (no-auth EU prices)
    ENTSOE Prices (override when token set)
-   ENTSOE Generation
    Elexon BMRS (only mutates GB)
+   ENTSOE Generation
    SMARD (only mutates DE)
+   REE Spain (only mutates ES)
+   RTE éCO2mix (only mutates FR)
+   EIA (US BAs: CAISO/ERCOT/NYISO/PJM/BPA, when EIA_API_KEY set)
+   CAISO (US-CAL no-auth backstop)
+   Statnett (NO2 hydro-floor backstop)
    Climate TRACE (static context)
    AWS Spot (boto3 path)
    AWS Pricing Bulk (anonymous CDN; only fills when boto3 didn't)
@@ -213,7 +354,7 @@ failover, no credit card anywhere.
    Lambda Labs
    Open-Meteo (primary weather)
    Visual Crossing / OpenWeatherMap / Tomorrow.io (only fill when Open-Meteo didn't)
-   EIA (US no-op for now)
+   NASA POWER (climatological tail-fallback for weather)
    ```
 
 4. Optimizer picks the slot with the lowest `total_g`, subject to the chosen mode.

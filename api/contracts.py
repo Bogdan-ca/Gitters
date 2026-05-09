@@ -67,6 +67,139 @@ class BudgetStatus(BaseModel):
     projected_overrun_pct: float
 
 
+class LiveRegionState(BaseModel):
+    """Current-hour energy state for one region.
+
+    Populated by hydrating a single ``CandidateSlot`` (region, now-floor-hour)
+    through every adapter. Used by ``GET /live`` to render a live energy map
+    of Europe — one tile per region with carbon, price, mix, and weather.
+    Map renderers consume ``lat`` / ``lng`` / ``display_name`` directly.
+    """
+
+    region: str
+    display_name: str
+    lat: float
+    lng: float
+    as_of: datetime  # the slot's start_time (current floor-hour, UTC)
+
+    # Carbon
+    intensity_g_per_kwh: float
+    intensity_source: str
+    fossil_pct: float
+    intensity_index: str | None = None  # GB only — categorical
+    stale: bool = False
+
+    # Wholesale price
+    day_ahead_price_eur_per_mwh: float = 0.0
+    is_negative_price: bool = False
+    is_low_price: bool = False
+    system_price_eur_per_mwh: float | None = None  # GB only
+
+    # Generation mix (MW)
+    wind_mw: float = 0.0
+    solar_mw: float = 0.0
+    nuclear_mw: float = 0.0
+    fossil_mw: float = 0.0
+    total_generation_mw: float = 0.0
+    renewable_share_pct: float = 0.0  # derived, for the map's color ramp
+
+    # Weather
+    wind_speed_ms: float | None = None
+    cloud_cover_pct: float | None = None
+    solar_ghi_w_m2: float | None = None
+    weather_narrative: str = ""
+    weather_source: str = ""
+
+    # Cloud / GPU pricing
+    spot_price_usd_per_hour: float | None = None
+    gpu_spot_price_usd_per_hour: float | None = None
+    gpu_provider: str = ""
+    gpu_model: str = ""
+    hetzner_price_eur_per_hour: float | None = None
+    gcp_price_usd_per_hour: float | None = None
+
+    # SMARD subregion intensity (DE only, empty dict otherwise)
+    subregion_intensity: dict[str, float] = Field(default_factory=dict)
+
+
+class LiveSnapshot(BaseModel):
+    """Bundle returned by ``GET /live`` — every region in one payload."""
+
+    fetched_at: datetime
+    regions: list[LiveRegionState]
+
+
+class SustainabilityRegionState(BaseModel):
+    """Per-region sustainability projection for ``GET /sustainability``.
+
+    Aggregates every sustainability-relevant signal — grid carbon, country
+    renewable share, water stress, drought, air quality, community impact,
+    e-waste recycling rate, embodied carbon reference, and operator/regulatory
+    badges — pulled from ~15 government, agency, NGO, and operator data
+    sources. Field-level provenance is encoded in the ``*_source`` strings;
+    `attributions` lists every upstream cited per CC-BY / OGL / Etalab /
+    Copernicus / IEA terms.
+    """
+
+    region: str
+    display_name: str
+    lat: float
+    lng: float
+    as_of: datetime
+
+    # Carbon / electricity
+    grid_intensity_g_per_kwh: float
+    grid_intensity_source: str
+    grid_intensity_annual_g_per_kwh: float | None = None
+    grid_intensity_annual_source: str = ""
+    fossil_pct: float = 0.0
+    renewable_share_pct: float = 0.0
+    country_renewable_share_pct: float | None = None
+    country_grid_intensity_g_per_kwh: float | None = None
+    regional_emissions_inventory_mt: float | None = None
+
+    # Water
+    water_stress_score: float | None = None
+    water_stress_label: str = ""
+    drought_status: str = ""
+    streamflow_anomaly_pct: float | None = None
+
+    # Air quality
+    air_quality_pm25_ug_m3: float | None = None
+    air_quality_no2_ug_m3: float | None = None
+    air_quality_aqi: int | None = None
+    air_quality_source: str = ""
+
+    # Community impact
+    community_burden_percentile: float | None = None
+
+    # E-waste / circular economy
+    ewaste_recycling_pct: float | None = None
+    ewaste_kg_per_capita: float | None = None
+
+    # Embodied carbon reference (per representative server, kg CO2e)
+    embodied_kgco2e_reference_server: float | None = None
+    embodied_source: str = ""
+
+    # Operator + regulatory metadata (static lookups)
+    operator_targets: list[str] = Field(default_factory=list)
+    regulatory_disclosures: list[str] = Field(default_factory=list)
+    eu_coc_participant: bool = False
+    cndcp_signatory: bool = False
+
+    # Source attribution for the response payload
+    attributions: list[str] = Field(default_factory=list)
+
+
+class SustainabilitySnapshot(BaseModel):
+    """Bundle returned by ``GET /sustainability``."""
+
+    fetched_at: datetime
+    regions: list[SustainabilityRegionState]
+    methodology: list[str] = Field(default_factory=list)
+    sources: list[str] = Field(default_factory=list)
+
+
 # --- Internal optimizer types (do NOT cross the API boundary) ---------------
 
 @dataclass
@@ -136,6 +269,44 @@ class CandidateSlot:
 
     # Climate TRACE static inventory context (regional, not slot-time).
     regional_emissions_inventory_mt: float | None = None
+
+    # --- Sustainability fields (populated by /sustainability adapters) ---
+    # Water context (WRI Aqueduct, JRC EDO, USGS, US Drought Monitor)
+    water_stress_score: float | None = None        # WRI Aqueduct BWS, 0-5
+    water_stress_label: str = ""                   # low | low-medium | medium-high | high | extremely high
+    drought_status: str = ""                       # "" | D0..D4 (US) | watch | warning | alert (EU CDI)
+    streamflow_anomaly_pct: float | None = None    # USGS NWIS percentile vs historical
+
+    # Air quality (OpenAQ + EEA)
+    air_quality_pm25_ug_m3: float | None = None
+    air_quality_no2_ug_m3: float | None = None
+    air_quality_aqi: int | None = None
+    air_quality_source: str = ""
+
+    # Community impact (US EPA EJScreen)
+    community_burden_percentile: float | None = None  # 0-100 EJ index percentile
+
+    # Country-level fallback (World Bank, Ember Climate)
+    country_renewable_share_pct: float | None = None        # WB EG.ELC.RNEW.ZS
+    country_grid_intensity_g_per_kwh: float | None = None   # Ember annual
+
+    # E-waste & circular economy (Eurostat, UN Global E-waste Monitor)
+    ewaste_recycling_pct: float | None = None      # collected & recovered share
+    ewaste_kg_per_capita: float | None = None
+
+    # Annual grid emission factor (EPA eGRID for US, GHG Protocol fallback elsewhere)
+    grid_intensity_annual_g_per_kwh: float | None = None
+    grid_intensity_annual_source: str = ""
+
+    # Embodied carbon reference (Boavizta — single representative server)
+    embodied_kgco2e_reference_server: float | None = None
+    embodied_source: str = ""
+
+    # Operator targets / regulatory disclosures (static lookup)
+    operator_targets: list[str] = field(default_factory=list)        # e.g. ["RE100:2030", "SBTi:1.5C"]
+    regulatory_disclosures: list[str] = field(default_factory=list)  # e.g. ["EU 2024/1364", "EnEfG"]
+    eu_coc_participant: bool = False
+    cndcp_signatory: bool = False
 
     # Provenance
     fetched_at: datetime | None = None

@@ -1,13 +1,58 @@
+# GreenShift — single `docker compose up` brings up the entire stack:
+#   1. `init`       — applies SQL schema, seeds regions + demo budgets, exits 0.
+#   2. `api`        — FastAPI gateway on :8000, blocked on `init` completing.
+#                     Surfaces /live, /sustainability, /jobs, /budgets, /load.
+#   3. `dashboard`  — Streamlit UI on :8501, blocked on `api` becoming healthy.
+#                     Tabs: Grid Status · Sustainability · Decision Trace ·
+#                     Carbon Waterfall · Team Budget.
+#
+# All credentials are loaded from `.env` (see `.env.example`). Every adapter
+# silent-skips when its key is unset, so the stack runs end-to-end with zero
+# keys via the no-auth Tier-1 sources (Energy-Charts, NESO, Open-Meteo, AWS
+# bulk pricing, Climate TRACE) plus the sustainability layer (WRI Aqueduct,
+# World Bank, Ember, USGS, EPA eGRID, GHG Protocol, Boavizta, Eurostat env_
+# waselee, UN E-waste, ERCOT, Elia, RE100/SBTi/CNDCP/EU CoC badges).
+#
+# Optional one-shot profiles (off by default — opt in with --profile <name>):
+#   * `prewarm`     — runs every adapter against the next 48h to warm caches.
+#                     `docker compose --profile prewarm up prewarm`
+#   * `simulator`   — load-balancer demo posting jobs into the API.
+#                     `docker compose --profile simulator up simulator`
+#
+# The image is built once (by the api service) and reused everywhere via the
+# shared `greenshift:latest` tag; later services just pull that local image.
+
+x-greenshift-image: &greenshift-image
+  build:
+    context: .
+    dockerfile: Dockerfile
+  image: greenshift:latest
+
+x-greenshift-env: &greenshift-env
+  env_file:
+    - path: .env
+      required: false
+  environment:
+    GREENSHIFT_DB: /data/greenshift.db
+
 services:
+  # One-shot bootstrap: applies schema.sql (idempotent) and seeds demo team
+  # budgets so the dashboard's Budget tab has data on first load. Exits 0
+  # on success — `api` waits for that with service_completed_successfully.
+  init:
+    <<: [*greenshift-image, *greenshift-env]
+    container_name: greenshift-init
+    command: ["python", "scripts/init_db.py"]
+    volumes:
+      - greenshift-data:/data
+    restart: "no"
+
   api:
-    build: .
-    image: greenshift:latest
+    <<: [*greenshift-image, *greenshift-env]
     container_name: greenshift-api
-    env_file:
-      - path: .env
-        required: false
-    environment:
-      GREENSHIFT_DB: /data/greenshift.db
+    depends_on:
+      init:
+        condition: service_completed_successfully
     ports:
       - "8000:8000"
     volumes:
@@ -21,14 +66,11 @@ services:
     restart: unless-stopped
 
   dashboard:
-    image: greenshift:latest
+    <<: [*greenshift-image, *greenshift-env]
     container_name: greenshift-dashboard
     depends_on:
       api:
         condition: service_healthy
-    env_file:
-      - path: .env
-        required: false
     environment:
       GREENSHIFT_API: http://api:8000
       GREENSHIFT_DB: /data/greenshift.db
@@ -39,18 +81,34 @@ services:
       - --server.port=8501
       - --server.address=0.0.0.0
       - --server.headless=true
+      - --browser.gatherUsageStats=false
     ports:
       - "8501:8501"
     volumes:
       - greenshift-data:/data
     restart: unless-stopped
 
-  # Load balancer simulator. Lives in the `simulator` profile so a vanilla
+  # Cache pre-warmer. Runs the full adapter pipeline once across the next
+  # 48h × all regions so the first dashboard load is fast and decisions
+  # don't hammer external APIs at request time. Opt-in via the profile.
+  prewarm:
+    <<: [*greenshift-image, *greenshift-env]
+    container_name: greenshift-prewarm
+    profiles: ["prewarm"]
+    depends_on:
+      api:
+        condition: service_healthy
+    command: ["python", "scripts/prewarm_cache.py"]
+    volumes:
+      - greenshift-data:/data
+    restart: "no"
+
+  # Load-balancer simulator. Lives in the `simulator` profile so a vanilla
   # `docker compose up` does not start it (the dashboard is the default UX);
   # opt in with `docker compose --profile simulator up simulator`. Attach
   # with `docker attach greenshift-simulator` to see the live ANSI dashboard.
   simulator:
-    image: greenshift:latest
+    <<: [*greenshift-image, *greenshift-env]
     container_name: greenshift-simulator
     profiles: ["simulator"]
     depends_on:
