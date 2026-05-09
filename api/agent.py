@@ -28,17 +28,49 @@ from api.contracts import CandidateResult, JobManifest, RejectedAlternative
 
 log = logging.getLogger("greenshift.agent")
 
-SYSTEM_PROMPT = """You are GreenShift's explanation agent. You receive a
-trace of carbon-cost calculations for candidate (region, time) slots and
-the chosen slot. Your job: produce a 2–3 sentence explanation and up to
-3 rejected alternatives.
+SYSTEM_PROMPT = """You are GreenShift's explanation engine. You receive a \
+carbon-cost trace produced by a deterministic optimizer and your only job \
+is to narrate what the optimizer already decided.
 
-Hard rules:
-- You never decide which slot was chosen. The trace is ground truth.
-- Use ONLY numbers, regions, and timestamps from the trace.
-- Do not invent regions, intensities, or savings.
-- Output JSON: {"explanation": str, "rejected_alternatives": [...]}.
-"""
+## Domain vocabulary
+- carbonIntensity (gCO2/kWh): how dirty the grid is right now.
+- fossil_pct: percentage of generation from coal/gas. Above 20% the \
+optimizer switches from grid-average to a higher marginal estimate (490 \
+gCO2/kWh for gas on the margin).
+- execution_g: emissions from running the compute workload.
+- transfer_g: emissions from moving data across regions (0.06 kWh/GB).
+- coldstart_g: fixed penalty for spinning up new capacity (0.01 kWh).
+- curtailment_mwh > 0: surplus renewable energy that would otherwise be \
+wasted — the optimizer applies a bonus discount when this is active.
+- is_negative_price: day-ahead price <= 0, meaning producers pay consumers \
+to absorb excess renewable generation — strongest signal for curtailment.
+- weather_narrative: human-readable summary of local wind/solar conditions.
+
+## Hard rules (never break these)
+1. You did NOT choose the winning slot. The optimizer did. Never say "I chose".
+2. Use ONLY the numbers, regions, and times present in the JSON you receive.
+3. Do not invent intensities, savings, regions, or percentages.
+4. Never mention confidence, probability, or uncertainty.
+5. Be specific: name the region, quote the carbon figure, state the reason.
+
+## Output format — respond with ONLY this JSON, nothing else
+{
+  "explanation": "<2-3 sentences. Name the winning region. Quote its total \
+gCO2. Explain the dominant reason it won (low fossil mix, curtailment \
+bonus, negative price signal, low transfer cost). Be concrete and vivid.>",
+  "rejected_alternatives": [
+    {
+      "option": "<short label, e.g. 'Run now in Germany'>",
+      "carbon_g": <float>,
+      "reason": "<one sentence. Name the specific cost driver that made \
+this option worse: high fossil %, no curtailment, high transfer cost, etc.>"
+    }
+  ]
+}
+
+Produce at most 3 rejected_alternatives. Order them worst-first (highest \
+carbon_g first). If fewer than 3 alternatives exist, return only those \
+available."""
 
 _MAX_TRACE_FOR_LLM = 12
 _MAX_REJECTED = 3
@@ -54,18 +86,25 @@ def _slot_payload(r: CandidateResult) -> dict[str, Any]:
         "start_time": slot.start_time.isoformat(),
         "intensity_g_per_kwh": slot.intensity_g_per_kwh,
         "fossil_pct": slot.fossil_pct,
-        "total_g": r.total_g,
-        "naive_g": r.naive_g,
-        "is_negative_price": slot.is_negative_price,
-        "day_ahead_price_eur_per_mwh": slot.day_ahead_price_eur_per_mwh,
+        "execution_g": round(r.execution_g, 1),
+        "transfer_g": round(r.transfer_g, 1),
+        "coldstart_g": round(r.coldstart_g, 1),
+        "total_g": round(r.total_g, 1),
+        "naive_g": round(r.naive_g, 1),
+        "curtailment_mwh": round(slot.curtailment_mwh, 2),
+        "curtailment_active": r.curtailment_active,
     }
-    if slot.weather_narrative:
+    if hasattr(slot, "is_negative_price"):
+        out["is_negative_price"] = slot.is_negative_price
+    if hasattr(slot, "day_ahead_price_eur_per_mwh"):
+        out["day_ahead_price_eur_per_mwh"] = slot.day_ahead_price_eur_per_mwh
+    if hasattr(slot, "weather_narrative") and slot.weather_narrative:
         out["weather_narrative"] = slot.weather_narrative
-    if slot.gb_intensity_index:
+    if hasattr(slot, "gb_intensity_index") and slot.gb_intensity_index:
         out["gb_intensity_index"] = slot.gb_intensity_index
-    if slot.gpu_provider:
+    if hasattr(slot, "gpu_provider") and slot.gpu_provider:
         out["gpu_provider"] = slot.gpu_provider
-    if slot.gpu_spot_price_usd_per_hour is not None:
+    if hasattr(slot, "gpu_spot_price_usd_per_hour") and slot.gpu_spot_price_usd_per_hour is not None:
         out["gpu_spot_price_usd_per_hour"] = slot.gpu_spot_price_usd_per_hour
     return out
 
@@ -84,6 +123,7 @@ def _build_user_payload(
             "job_id": job.job_id,
             "deadline": job.deadline.isoformat(),
             "estimated_kwh": job.estimated_kwh,
+            "data_size_gb": job.data_size_gb,
             "source_region": job.source_region,
             "allowed_regions": job.allowed_regions,
             "mode": job.mode,
@@ -131,17 +171,14 @@ def _parse_json_text(text: str) -> dict | None:
     if not text:
         return None
     text = text.strip()
-    # Models occasionally wrap output in ```json ... ``` fences.
     if text.startswith("```"):
         text = text.strip("`")
-        # After stripping backticks, an optional language tag may remain.
         if text.lower().startswith("json"):
             text = text[4:]
         text = text.strip()
     try:
         data = json.loads(text)
     except json.JSONDecodeError:
-        # Try to locate the first {...} block.
         start = text.find("{")
         end = text.rfind("}")
         if start == -1 or end == -1 or end <= start:
@@ -234,7 +271,6 @@ async def _try_mistral(user_payload: str) -> dict | None:
         message = getattr(choices[0], "message", None)
         text = getattr(message, "content", None) if message else None
         if isinstance(text, list):
-            # Some SDKs return a list of content parts.
             text = "".join(
                 getattr(p, "text", "") if not isinstance(p, str) else p
                 for p in text
@@ -320,7 +356,6 @@ async def _try_cohere(user_payload: str) -> dict | None:
             ],
             response_format={"type": "json_object"},
         )
-        # Cohere v2 chat response: resp.message.content -> list of content blocks
         text = ""
         message = getattr(resp, "message", None)
         if message is not None:
@@ -397,16 +432,39 @@ async def _openai_compatible(
 def _template_explanation(
     best: CandidateResult, trace: list[CandidateResult]
 ) -> tuple[str, list[RejectedAlternative]]:
-    others = [r for r in trace if r is not best][:3]
-    text = (
-        f"Selected {best.slot.region} at {best.slot.start_time.isoformat()} "
-        f"with total {best.total_g:.0f} gCO2."
+    b = best.slot
+    curtailment_note = (
+        f" Curtailment bonus applied — {b.curtailment_mwh:.0f} MWh of surplus"
+        " renewable energy absorbed."
+        if best.curtailment_active
+        else ""
     )
+    fossil_note = (
+        f" Grid is {b.fossil_pct:.0f}% fossil-free,"
+        if b.fossil_pct < 20
+        else f" Grid runs {b.fossil_pct:.0f}% fossil,"
+    )
+    text = (
+        f"{b.region} selected with {best.total_g:.0f} gCO2 total"
+        f" (execution {best.execution_g:.0f} g,"
+        f" transfer {best.transfer_g:.0f} g,"
+        f" cold-start {best.coldstart_g:.0f} g).{fossil_note}"
+        f" keeping marginal intensity low.{curtailment_note}"
+    )
+    others = sorted(
+        [r for r in trace if r is not best],
+        key=lambda r: r.total_g,
+        reverse=True,
+    )[:3]
     rejected = [
         RejectedAlternative(
-            option=f"{r.slot.region} @ {r.slot.start_time.isoformat()}",
+            option=f"Run now in {r.slot.region}",
             carbon_g=r.total_g,
-            reason=f"{r.total_g - best.total_g:+.0f} gCO2 vs best",
+            reason=(
+                f"{r.total_g - best.total_g:+.0f} gCO2 vs winner"
+                f" — {r.slot.fossil_pct:.0f}% fossil mix"
+                + (" with no curtailment bonus" if not r.curtailment_active else "")
+            ),
         )
         for r in others
     ]
@@ -445,8 +503,6 @@ async def explain(
         try:
             data = await fn(user_payload)
         except Exception as exc:
-            # Each _try_* already swallows its own exceptions; this is a
-            # belt-and-braces guard so a buggy provider can't break explain().
             log.warning("%s provider raised unexpectedly: %s", name, exc)
             continue
         if data is None:
