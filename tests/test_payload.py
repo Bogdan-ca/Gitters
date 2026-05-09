@@ -1,9 +1,10 @@
-"""Quick smoke-test for _build_payload. Run via docker-compose, not pytest."""
+"""Quick smoke-test for _build_user_payload. Run via docker-compose, not pytest."""
+import asyncio
 import json
 from datetime import datetime, timezone, timedelta
 
 from api.contracts import CandidateSlot, CandidateResult, JobManifest, Compute
-from api.agent import _build_payload
+from api.agent import _build_user_payload, explain
 
 slot_fr = CandidateSlot("FR", datetime.now(timezone.utc), 82.0, 8.0, 150.0)
 slot_de = CandidateSlot("DE", datetime.now(timezone.utc), 420.0, 65.0, 0.0)
@@ -24,21 +25,15 @@ job = JobManifest(
     team="alpha",
 )
 
-result = _build_payload(job, best, [best, alt1, alt2])
+result = json.loads(_build_user_payload(job, best, [best, alt1, alt2]))
 print(json.dumps(result, indent=2))
 
-assert result["chosen"]["region"] == "FR"
-assert result["chosen"]["curtailment_active"] is True
-assert result["alternatives"][0]["region"] == "DE", "DE should be worst (highest carbon)"
-assert result["alternatives"][1]["region"] == "RO"
-assert len(result["alternatives"]) == 2
+assert result["best"]["region"] == "FR"
+assert result["best"]["curtailment_active"] is True
+assert result["candidates"][2]["region"] == "DE"
 print("\nAll assertions passed.")
 
-
 if __name__ == "__main__":
-    import asyncio
-    from api.agent import explain
-
     explanation, rejected = asyncio.run(explain(job, best, [best, alt1, alt2]))
     print("\n--- LLM explanation ---")
     print(explanation)
