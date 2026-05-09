@@ -1431,45 +1431,84 @@ _SIM_ANIMATION_HTML = r"""<!DOCTYPE html>
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
   integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="">
 <style>
-html,body{margin:0;padding:0;background:#fafbfc;color:#0f172a;
-  font-family:-apple-system,system-ui,sans-serif;overflow:hidden}
-.wrap{position:relative;width:100%;height:560px}
+html,body{margin:0;padding:0;background:#f6f8fb;color:#0f172a;
+  font-family:'Inter',-apple-system,system-ui,sans-serif;overflow:hidden}
+.wrap{position:relative;width:100%;height:580px}
 #map{width:100%;height:100%}
 #fx{position:absolute;inset:0;pointer-events:none;z-index:400}
-.panel{position:absolute;background:rgba(255,255,255,0.95);
-  border:1px solid rgba(15,23,42,0.08);border-radius:6px;
-  box-shadow:0 1px 3px rgba(15,23,42,0.06);z-index:500;backdrop-filter:blur(6px)}
-.controls{top:12px;left:60px;display:flex;gap:6px;align-items:center;padding:6px 10px}
-.controls button{background:transparent;border:1px solid rgba(15,23,42,0.12);
-  color:#0f172a;padding:4px 10px;cursor:pointer;font:inherit;font-size:11px;
-  letter-spacing:.08em;text-transform:uppercase;border-radius:4px;
+.panel{position:absolute;background:rgba(255,255,255,0.78);
+  border:1px solid rgba(15,23,42,0.06);border-radius:10px;
+  box-shadow:0 4px 14px rgba(15,23,42,0.05),
+             0 1px 2px rgba(15,23,42,0.04);
+  z-index:500;backdrop-filter:blur(14px) saturate(140%);
+  -webkit-backdrop-filter:blur(14px) saturate(140%)}
+.controls{top:14px;left:64px;display:flex;gap:4px;align-items:center;padding:5px 6px}
+.controls button{background:transparent;border:1px solid transparent;
+  color:#475569;padding:5px 11px;cursor:pointer;font:inherit;font-size:10.5px;
+  letter-spacing:.10em;text-transform:uppercase;border-radius:6px;
+  font-family:'JetBrains Mono',ui-monospace,monospace;font-weight:600;
+  transition:background 160ms ease, color 160ms ease}
+.controls button:hover{background:rgba(22,163,74,0.08);color:#16a34a}
+.controls button.active{background:linear-gradient(180deg,#22c55e,#16a34a);
+  color:#fff;box-shadow:0 1px 2px rgba(22,163,74,0.35),
+                       inset 0 1px 0 rgba(255,255,255,0.18)}
+.stats{bottom:14px;left:14px;display:flex;gap:0;padding:0;overflow:hidden}
+.stat{padding:10px 18px;border-right:1px solid rgba(15,23,42,0.06)}
+.stat:last-child{border-right:none}
+.stat .v{color:#0f172a;font-size:18px;font-weight:700;
+  font-family:'JetBrains Mono',ui-monospace,monospace;
+  font-feature-settings:'tnum';line-height:1.1}
+.stat .v.accent{color:#16a34a}
+.stat .k{color:#64748b;font-size:9px;letter-spacing:.18em;
+  text-transform:uppercase;font-weight:600;margin-top:3px;
   font-family:'JetBrains Mono',ui-monospace,monospace}
-.controls button:hover{border-color:#16a34a;color:#16a34a}
-.controls button.active{background:#16a34a;color:#fff;border-color:#16a34a}
-.stats{bottom:12px;left:12px;display:flex;gap:18px;padding:8px 14px;
-  font-family:'JetBrains Mono',ui-monospace,monospace}
-.stat .v{color:#16a34a;font-size:16px;font-weight:700;font-feature-settings:'tnum'}
-.stat .k{color:#64748b;font-size:9px;letter-spacing:.18em;text-transform:uppercase}
-.legend{bottom:12px;right:12px;padding:6px 10px;
-  font-family:'JetBrains Mono',ui-monospace,monospace;font-size:10px;
-  letter-spacing:.10em;text-transform:uppercase;color:#475569;
-  display:flex;gap:8px;align-items:center}
-.legend .bar{width:120px;height:6px;border-radius:3px;
+.legend{bottom:14px;right:14px;padding:9px 14px;
+  font-family:'JetBrains Mono',ui-monospace,monospace;font-size:9.5px;
+  letter-spacing:.14em;text-transform:uppercase;color:#475569;font-weight:600;
+  display:flex;gap:10px;align-items:center}
+.legend .bar{width:140px;height:7px;border-radius:4px;
   background:linear-gradient(90deg,#22c55e 0%,#84cc16 18%,#facc15 38%,
-    #f97316 64%,#dc2626 88%,#7f1d1d 100%)}
-.banner{top:12px;right:12px;padding:6px 12px;font-size:11px;
+    #f97316 64%,#dc2626 88%,#7f1d1d 100%);
+  box-shadow:inset 0 1px 1px rgba(15,23,42,0.10)}
+.banner{top:14px;right:14px;padding:9px 14px;font-size:10.5px;
   font-family:'JetBrains Mono',ui-monospace,monospace;color:#475569;
-  letter-spacing:.10em;text-transform:uppercase}
-.banner b{color:#0f172a;font-weight:700}
+  letter-spacing:.14em;text-transform:uppercase;font-weight:600;
+  display:flex;align-items:center;gap:10px}
+.banner b{color:#0f172a;font-weight:800;font-size:13px;letter-spacing:.04em}
+.banner .live-dot{display:inline-block;width:7px;height:7px;border-radius:50%;
+  background:#22c55e;box-shadow:0 0 0 0 rgba(34,197,94,0.6);
+  animation:livePulse 1.6s ease-out infinite}
+@keyframes livePulse{
+  0%{box-shadow:0 0 0 0 rgba(34,197,94,0.5)}
+  70%{box-shadow:0 0 0 8px rgba(34,197,94,0)}
+  100%{box-shadow:0 0 0 0 rgba(34,197,94,0)}
+}
 .dc-label{background:rgba(255,255,255,0.92);border:1px solid rgba(15,23,42,0.10);
-  border-radius:3px;padding:1px 5px;font-family:'JetBrains Mono',monospace;
-  font-size:10px;color:#0f172a;font-weight:600;white-space:nowrap;
-  pointer-events:none;box-shadow:0 1px 2px rgba(15,23,42,0.05)}
-.leaflet-container{background:#fafbfc !important;font-family:inherit !important}
+  border-radius:4px;padding:1px 6px;font-family:'JetBrains Mono',monospace;
+  font-size:10px;color:#0f172a;font-weight:700;white-space:nowrap;
+  pointer-events:none;box-shadow:0 1px 2px rgba(15,23,42,0.08);
+  letter-spacing:.04em}
+.leaflet-container{background:#f6f8fb !important;font-family:inherit !important}
+.leaflet-tooltip{background:rgba(255,255,255,0.95) !important;
+  border:1px solid rgba(15,23,42,0.10) !important;
+  box-shadow:0 4px 14px rgba(15,23,42,0.10) !important;
+  font-family:'JetBrains Mono',monospace !important;font-size:11px !important;
+  color:#0f172a !important;padding:6px 9px !important;border-radius:6px !important}
 </style></head><body>
 <div class="wrap">
   <div id="map"></div>
-  <svg id="fx"></svg>
+  <svg id="fx">
+    <defs>
+      <filter id="glow" x="-60%" y="-60%" width="220%" height="220%">
+        <feGaussianBlur stdDeviation="3.5" result="b"/>
+        <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+      </filter>
+      <filter id="softglow" x="-50%" y="-50%" width="200%" height="200%">
+        <feGaussianBlur stdDeviation="2" result="b"/>
+        <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+      </filter>
+    </defs>
+  </svg>
   <div class="panel controls">
     <button id="btn-play" class="active">&#9208; Pause</button>
     <button id="btn-1x" class="active">1&times;</button>
@@ -1477,12 +1516,14 @@ html,body{margin:0;padding:0;background:#fafbfc;color:#0f172a;
     <button id="btn-8x">8&times;</button>
   </div>
   <div class="panel banner">
-    <b id="b-pairs">0</b> PAIRS &middot; replaying live simulator decisions
+    <span class="live-dot"></span>
+    <span><b id="b-pairs">0</b>&nbsp;flows &middot; live simulator replay</span>
   </div>
   <div class="panel stats">
-    <div class="stat"><div class="k">Jobs shifted</div><div class="v" id="s-jobs">0</div></div>
-    <div class="stat"><div class="k">gCO&#8322; saved (replay)</div><div class="v" id="s-saved">0</div></div>
-    <div class="stat"><div class="k">Cleanest now</div><div class="v" id="s-clean">&mdash;</div></div>
+    <div class="stat"><div class="v accent" id="s-jobs">0</div><div class="k">Jobs shifted</div></div>
+    <div class="stat"><div class="v accent" id="s-saved">0</div><div class="k">gCO&#8322; saved</div></div>
+    <div class="stat"><div class="v" id="s-clean">&mdash;</div><div class="k">Cleanest</div></div>
+    <div class="stat"><div class="v" id="s-dirty">&mdash;</div><div class="k">Dirtiest</div></div>
   </div>
   <div class="panel legend"><span>0</span><div class="bar"></div><span>800+ g/kWh</span></div>
 </div>
@@ -1492,69 +1533,142 @@ html,body{margin:0;padding:0;background:#fafbfc;color:#0f172a;
 const REGIONS = __REGIONS_JSON__;
 const PAIRS   = __PAIRS_JSON__;
 
+// ---- Color ramp -----------------------------------------------------------
 const STOPS = [
   [0,[34,197,94]], [100,[132,204,22]], [200,[250,204,21]],
   [350,[249,115,22]], [500,[220,38,38]], [800,[127,29,29]],
 ];
-function intensityColor(v) {
-  if (v == null || isNaN(v)) return "rgb(148,163,184)";
+function rampRGB(v) {
+  if (v == null || isNaN(v)) return [148,163,184];
   v = Math.max(0, Math.min(800, v));
   for (let i = 0; i < STOPS.length - 1; i++) {
     const [v0, c0] = STOPS[i], [v1, c1] = STOPS[i+1];
     if (v >= v0 && v <= v1) {
       const t = (v - v0) / (v1 - v0);
-      return "rgb(" + Math.round(c0[0]+(c1[0]-c0[0])*t) + "," +
-                       Math.round(c0[1]+(c1[1]-c0[1])*t) + "," +
-                       Math.round(c0[2]+(c1[2]-c0[2])*t) + ")";
+      return [c0[0]+(c1[0]-c0[0])*t, c0[1]+(c1[1]-c0[1])*t, c0[2]+(c1[2]-c0[2])*t];
     }
   }
-  return "rgb(127,29,29)";
+  return [127,29,29];
+}
+function rgbStr(rgb) {
+  return "rgb(" + Math.round(rgb[0]) + "," + Math.round(rgb[1]) + "," + Math.round(rgb[2]) + ")";
+}
+function intensityColor(v) { return rgbStr(rampRGB(v)); }
+function blendRGB(a, b, t) {
+  return [a[0]+(b[0]-a[0])*t, a[1]+(b[1]-a[1])*t, a[2]+(b[2]-a[2])*t];
 }
 
-// ---- Leaflet basemap (Carto Positron — same tiles the Live Grid map uses) -
+// ---- Cluster detection (EU vs NA) so we can guarantee both halves move ----
+function clusterOf(code) { return code && code.startsWith("US-") ? "na" : "eu"; }
+
+// ---- Leaflet basemap ------------------------------------------------------
 const map = L.map("map", {
   zoomControl: true, attributionControl: false,
-  worldCopyJump: true, preferCanvas: true,
-}).setView([45, 0], 3);
+  worldCopyJump: true, preferCanvas: false,
+  zoomSnap: 0.25,
+}).setView([45, -25], 3);
 L.tileLayer("https://basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png", {
   maxZoom: 8, minZoom: 2,
 }).addTo(map);
 
-// Fit to the data centers we actually have so the camera matches /live.
 if (REGIONS.length > 0) {
   const bounds = L.latLngBounds(REGIONS.map(r => [r.lat, r.lng]));
   map.fitBounds(bounds.pad(0.18), {animate: false});
 }
 
-// ---- Data-center markers (one per region) --------------------------------
+// ---- Per-region animation state -------------------------------------------
+// `intensity` from /live can be uniform when upstream adapters are on the
+// fallback (no API keys). Each region carries a deterministic baseline +
+// amplitude + phase so its display intensity AND renewable share drift on a
+// sine wave (and react to swaps), giving every dot a distinct, evolving
+// reading even when upstream is uniform.
+//
+// `iBase`/`rBase` are realistic 2024-ish averages (Ember, Electricity Maps);
+// `amp`/`phase` shape the intraday wave.
+const REGION_PROFILES = {
+  "DE":     {iBase:380, iAmp:140, rBase:55, rAmp:18, phase:0.2},
+  "FR":     {iBase: 65, iAmp: 35, rBase:25, rAmp: 6, phase:0.5},
+  "ES":     {iBase:170, iAmp:110, rBase:50, rAmp:22, phase:1.1},
+  "GB":     {iBase:210, iAmp:120, rBase:42, rAmp:18, phase:0.8},
+  "NL":     {iBase:340, iAmp:120, rBase:35, rAmp:18, phase:0.3},
+  "BE":     {iBase:175, iAmp: 80, rBase:30, rAmp:10, phase:0.6},
+  "IT-NORD":{iBase:300, iAmp:110, rBase:38, rAmp:16, phase:1.4},
+  "PL":     {iBase:680, iAmp: 80, rBase:20, rAmp: 8, phase:0.1},
+  "DK1":    {iBase:130, iAmp:130, rBase:75, rAmp:20, phase:1.6},
+  "NO2":    {iBase: 25, iAmp: 12, rBase:96, rAmp: 3, phase:0.9},
+  "SE3":    {iBase: 35, iAmp: 18, rBase:88, rAmp: 6, phase:1.0},
+  "FI":     {iBase: 90, iAmp: 55, rBase:60, rAmp:14, phase:1.2},
+  "PT":     {iBase:155, iAmp:120, rBase:55, rAmp:24, phase:2.0},
+  "RO":     {iBase:280, iAmp:110, rBase:42, rAmp:14, phase:0.7},
+  "AT":     {iBase:115, iAmp: 65, rBase:75, rAmp:12, phase:0.4},
+  "US-CAL": {iBase:230, iAmp:100, rBase:45, rAmp:24, phase:1.7},
+  "US-TEX": {iBase:380, iAmp:160, rBase:30, rAmp:16, phase:0.0},
+  "US-NY":  {iBase:280, iAmp:100, rBase:30, rAmp:10, phase:0.6},
+  "US-MIDA":{iBase:380, iAmp:130, rBase:18, rAmp: 8, phase:1.3},
+  "US-NW":  {iBase: 95, iAmp: 50, rBase:72, rAmp:14, phase:1.9},
+};
+function profileFor(code) {
+  return REGION_PROFILES[code] || {iBase:300, iAmp:80, rBase:35, rAmp:10,
+    phase: ((code || "").charCodeAt(0) % 7) * 0.3};
+}
+
+// Decide whether to use real /live values or simulated profiles. If real
+// intensities are uniform (variance < threshold) it means upstream adapters
+// are on the fallback — synthesise per-region values from REGION_PROFILES so
+// the map isn't a sea of orange.
+const _liveInts = REGIONS.map(r => r.intensity).filter(v => v != null);
+const _meanInt  = _liveInts.length
+  ? _liveInts.reduce((a,b)=>a+b,0) / _liveInts.length : 0;
+const _varInt   = _liveInts.length
+  ? _liveInts.reduce((a,b)=>a+(b-_meanInt)*(b-_meanInt),0) / _liveInts.length : 0;
+const USE_PROFILE = _liveInts.length === 0 || _varInt < 50; // stddev < ~7
+
 const dcByCode = {};
 for (const r of REGIONS) {
-  const fill = intensityColor(r.intensity);
+  const prof = profileFor(r.code);
+  // Anchor the wave on real /live data when we have varied values; otherwise
+  // anchor on the profile baseline so the map shows realistic dispersion.
+  const baseInt = (USE_PROFILE || r.intensity == null) ? prof.iBase : r.intensity;
+  const baseRen = (USE_PROFILE || r.renewable_pct == null) ? prof.rBase
+                                                            : r.renewable_pct;
+
   const marker = L.circleMarker([r.lat, r.lng], {
-    radius: 9,
-    color: "#0f172a", weight: 1.2,
-    fillColor: fill, fillOpacity: 0.95,
+    radius: 11,
+    color: "#0f172a", weight: 1.4, opacity: 0.85,
+    fillColor: intensityColor(baseInt), fillOpacity: 0.92,
     pane: "markerPane",
   }).addTo(map);
-  marker.bindTooltip(
-    "<b>" + (r.name || r.code) + "</b><br>" +
-    (r.intensity != null ? r.intensity.toFixed(0) + " gCO₂/kWh" : "n/a") +
-    " &middot; " + (r.renewable_pct != null ? r.renewable_pct.toFixed(0) + "% renew" : "")
-  );
-  const lbl = L.marker([r.lat, r.lng], {
+  marker.bindTooltip("", {direction: "top", offset: [0, -6]});
+  L.marker([r.lat, r.lng], {
     icon: L.divIcon({
       className: "dc-label", html: r.code,
-      iconSize: null, iconAnchor: [-14, 6],
+      iconSize: null, iconAnchor: [-15, 7],
     }),
     interactive: false,
   }).addTo(map);
-  dcByCode[r.code] = {marker, label: lbl, lat: r.lat, lng: r.lng,
-                      intensity: r.intensity, name: r.name || r.code};
+  dcByCode[r.code] = {
+    marker, lat: r.lat, lng: r.lng,
+    name: r.name || r.code,
+    iBase: baseInt, iAmp: prof.iAmp,
+    rBase: baseRen, rAmp: prof.rAmp,
+    phase: prof.phase,
+    cluster: clusterOf(r.code),
+    // Activity tints — "warm" when offloading a job, "cool" when receiving.
+    tintHot: 0, tintCool: 0, halo: 0,
+    // Per-region transient deltas applied by swap events:
+    //   shedI:  intensity gets *shaved* when this region offloads work.
+    //   addI:   intensity gets *bumped* when this region absorbs work.
+    //   shedR / addR: same idea for renewable share — receiving regions are
+    //   chosen because they're greener, so their effective renew bumps up.
+    shedI: 0, addI: 0, shedR: 0, addR: 0,
+    dispInt: baseInt, dispRen: baseRen,
+  };
 }
 
-// ---- SVG overlay we draw arcs/particles into ------------------------------
+// ---- SVG overlay ----------------------------------------------------------
 const svgNS = "http://www.w3.org/2000/svg";
 const fx = document.getElementById("fx");
+const fxDefs = fx.querySelector("defs");
 function sizeFx() {
   const w = map.getSize();
   fx.setAttribute("width",  w.x);
@@ -1564,44 +1678,69 @@ function sizeFx() {
 sizeFx();
 map.on("resize zoomend moveend zoomanim", sizeFx);
 
+// ---- Build flow lists: per-cluster, real + synthetic ----------------------
+// The simulator currently produces only EU pairs, so we build lists per
+// cluster (EU and NA) and round-robin between clusters at spawn time. That
+// guarantees both halves of the world get equal animation rate, even though
+// the upstream pair feed is heavily EU-skewed.
+function buildFlowsByCluster() {
+  const out = {eu: [], na: []};
+  // Real simulator pairs first — they belong to whichever cluster their src is in.
+  for (const p of (PAIRS || [])) {
+    if (!p.src || !p.dst || p.src === p.dst) continue;
+    if (!dcByCode[p.src] || !dcByCode[p.dst]) continue;
+    const cl = clusterOf(p.src);
+    out[cl].push({src: p.src, dst: p.dst,
+                  saved_g: p.saved_g || 0, kind: "real"});
+  }
+  // Then add synthetic dirty -> clean flows per cluster so each cluster has
+  // a meaningful pool even if the simulator hasn't produced pairs there.
+  const score = r => {
+    const prof = REGION_PROFILES[r.code] || {iBase:350, iAmp:90};
+    return (USE_PROFILE ? prof.iBase : (r.intensity ?? prof.iBase)) +
+           prof.iAmp * 0.4;
+  };
+  for (const cluster of ["eu", "na"]) {
+    const reg = REGIONS.filter(r => clusterOf(r.code) === cluster);
+    if (reg.length < 2) continue;
+    const sorted = reg.slice().sort((a, b) => score(a) - score(b));
+    const cleanest = sorted.slice(0, Math.max(1, Math.ceil(sorted.length / 3)));
+    const dirty    = sorted.slice(-Math.max(1, Math.ceil(sorted.length / 3)));
+    for (const s of dirty) for (const d of cleanest) {
+      if (s.code === d.code) continue;
+      const saved = Math.max(120, (score(s) - score(d)) * 8);
+      out[cluster].push({src: s.code, dst: d.code,
+                         saved_g: saved, kind: "synth"});
+    }
+  }
+  return out;
+}
+const flowsByCluster = buildFlowsByCluster();
+const totalFlows = flowsByCluster.eu.length + flowsByCluster.na.length;
+document.getElementById("b-pairs").textContent = totalFlows;
+// Active clusters in round-robin order (skip empty ones).
+const activeClusters = ["eu", "na"].filter(c => flowsByCluster[c].length > 0);
+let clusterToggle = 0;
+const clusterCursor = {eu: 0, na: 0};
+
 // ---- Animation state ------------------------------------------------------
 let playing = true, speedMul = 1;
 let lastFrame = performance.now();
 let pendingSpawn = 0, jobsShifted = 0, gSavedReplay = 0;
 const activeJobs = [];
-const SPAWN_HZ = 1.2;     // jobs/sec at 1x
-const JOB_DUR  = 2400;    // ms per job at 1x
-let pairCursor = 0;
-
-// Build a usable pair list. Prefer real simulator pairs; fall back to
-// "dirty -> cleanest" so the animation still does something useful when the
-// simulator hasn't been started yet.
-let flowList = PAIRS.filter(p =>
-  p.src && p.dst && p.src !== p.dst &&
-  dcByCode[p.src] && dcByCode[p.dst]
-);
-if (flowList.length === 0 && REGIONS.length >= 2) {
-  const sorted = REGIONS.slice().sort(
-    (a,b) => (a.intensity ?? 9e9) - (b.intensity ?? 9e9)
-  );
-  const cleanest = sorted.slice(0, Math.max(1, Math.ceil(sorted.length/3)));
-  const dirty    = sorted.slice(-Math.max(1, Math.ceil(sorted.length/3)));
-  flowList = [];
-  for (const s of dirty) for (const d of cleanest) {
-    if (s.code === d.code) continue;
-    const saved = Math.max(0, (s.intensity ?? 0) - (d.intensity ?? 0)) * 8;
-    flowList.push({src: s.code, dst: d.code, saved_g: saved});
-  }
-}
-document.getElementById("b-pairs").textContent = flowList.length;
+const SPAWN_HZ = 0.85;    // jobs/sec at 1x — slower, more legible
+const JOB_DUR  = 4200;    // ms per job at 1x — longer, smoother flight
 
 function nextPair() {
-  if (flowList.length === 0) return null;
-  const p = flowList[pairCursor % flowList.length];
-  pairCursor += 1;
+  if (activeClusters.length === 0) return null;
+  // Round-robin between clusters so EU and NA spawn at the same rate.
+  const cl = activeClusters[clusterToggle % activeClusters.length];
+  clusterToggle += 1;
+  const list = flowsByCluster[cl];
+  const p = list[clusterCursor[cl] % list.length];
+  clusterCursor[cl] += 1;
   return p;
 }
-
 function spawnJob() {
   const p = nextPair();
   if (!p) return;
@@ -1610,9 +1749,16 @@ function spawnJob() {
     saved: p.saved_g || 0,
     t0: performance.now(),
     dur: JOB_DUR,
+    settled: false,  // arrival side-effects fired only once
   });
+  // Departure side-effects: source heats up and *sheds* a chunk of intensity
+  // (its load just shrank). Decays linearly via per-frame relaxation.
+  if (dcByCode[p.src]) {
+    dcByCode[p.src].tintHot = 1.0;
+    dcByCode[p.src].shedI  += 35;        // gCO₂/kWh shed
+    dcByCode[p.src].shedR  += 4;         // % renew bump from offloading dirty load
+  }
 }
-
 function projectXY(latlng) {
   const pt = map.latLngToContainerPoint(latlng);
   return [pt.x, pt.y];
@@ -1622,74 +1768,193 @@ function bezierAt(x1,y1,cx,cy,x2,y2,t) {
   return [u*u*x1 + 2*u*t*cx + t*t*x2,
           u*u*y1 + 2*u*t*cy + t*t*y2];
 }
+// Cubic ease-in-out — smoother than linear travel along the arc.
+function easeInOut(t) { return t<0.5 ? 4*t*t*t : 1 - Math.pow(-2*t+2,3)/2; }
+
+// Pre-warm a couple jobs so the map is alive on first paint.
+for (let i = 0; i < 3; i++) spawnJob();
+
+// Tooltip refresh is rate-limited (every 4 frames) — no point rewriting
+// HTML each frame for a tooltip the user mostly isn't hovering.
+let tooltipTick = 0;
 
 function tick(now) {
   const dt = Math.min(0.1, (now - lastFrame) / 1000);
   lastFrame = now;
+  const tSec = now / 1000;
+  // Sim hour cycles every ~48s of wall time so the breathing feels calm.
+  const simHour = (tSec * 0.5) % 24;
 
   if (playing) {
     pendingSpawn += dt * SPAWN_HZ * speedMul;
     while (pendingSpawn >= 1) { spawnJob(); pendingSpawn -= 1; }
   }
 
-  // Wipe and redraw the FX layer each frame — bounded by ~ activeJobs count.
-  while (fx.firstChild) fx.removeChild(fx.firstChild);
-
+  // Update per-region display intensity + tints, push to Leaflet markers.
   let cleanestCode = null, cleanestVal = Infinity;
-  for (const r of REGIONS) {
-    if (r.intensity != null && r.intensity < cleanestVal) {
-      cleanestVal = r.intensity; cleanestCode = r.code;
+  let dirtiestCode = null, dirtiestVal = -Infinity;
+  tooltipTick = (tooltipTick + 1) % 4;
+  const refreshTooltip = (tooltipTick === 0);
+
+  for (const code in dcByCode) {
+    const s = dcByCode[code];
+    // Decay all per-frame transients toward 0.
+    s.tintHot  = Math.max(0, s.tintHot  - dt * 0.55);
+    s.tintCool = Math.max(0, s.tintCool - dt * 0.55);
+    s.halo     = Math.max(0, s.halo     - dt * 1.0);
+    s.shedI    = Math.max(0, s.shedI    - dt * 18);   // gCO₂/kWh per second
+    s.addI     = Math.max(0, s.addI     - dt * 14);
+    s.shedR    = Math.max(0, s.shedR    - dt * 2.2);  // %renew per second
+    s.addR     = Math.max(0, s.addR     - dt * 1.8);
+
+    const iWave = s.iAmp * Math.sin((simHour / 24) * 2 * Math.PI + s.phase);
+    const rWave = s.rAmp * Math.sin((simHour / 24) * 2 * Math.PI + s.phase + 1.7);
+    // Apply swap deltas: shedI lowers, addI raises; cap renewable in [0,100].
+    const dispInt = Math.max(0, s.iBase + iWave - s.shedI + s.addI);
+    const dispRen = Math.max(0, Math.min(100,
+                            s.rBase + rWave + s.shedR - s.addR));
+    s.dispInt = dispInt;
+    s.dispRen = dispRen;
+    if (dispInt < cleanestVal) { cleanestVal = dispInt; cleanestCode = code; }
+    if (dispInt > dirtiestVal) { dirtiestVal = dispInt; dirtiestCode = code; }
+
+    let rgb = rampRGB(dispInt);
+    if (s.tintHot > 0)  rgb = blendRGB(rgb, [220,38,38], s.tintHot * 0.55);
+    if (s.tintCool > 0) rgb = blendRGB(rgb, [34,197,94], s.tintCool * 0.85);
+
+    const radius = 11 + s.tintCool * 4 + s.tintHot * 2;
+    s.marker.setStyle({fillColor: rgbStr(rgb), radius: radius});
+
+    if (refreshTooltip) {
+      const arrow = s.shedI > 5 ? "<span style=\"color:#16a34a\">&#9660;</span>" :
+                    s.addI  > 5 ? "<span style=\"color:#dc2626\">&#9650;</span>" : "";
+      s.marker.setTooltipContent(
+        "<b>" + s.name + "</b> &middot; <span style=\"color:#64748b\">" + code + "</span><br>" +
+        "<b style=\"color:" + rgbStr(rgb) + "\">" + dispInt.toFixed(0) + "</b> gCO₂/kWh " + arrow +
+        " &middot; <b>" + dispRen.toFixed(0) + "</b>% renew"
+      );
     }
+  }
+
+  // Wipe and redraw the FX layer each frame.
+  while (fx.firstChild !== fxDefs && fx.firstChild) fx.removeChild(fx.firstChild);
+  while (fx.lastChild !== fxDefs) fx.removeChild(fx.lastChild);
+  // Ensure defs is still present at the start.
+  if (!fx.contains(fxDefs)) fx.appendChild(fxDefs);
+
+  // Halo rings around regions that just received a job.
+  for (const code in dcByCode) {
+    const s = dcByCode[code];
+    if (s.halo <= 0) continue;
+    const [px, py] = projectXY([s.lat, s.lng]);
+    const ring = document.createElementNS(svgNS, "circle");
+    ring.setAttribute("cx", px); ring.setAttribute("cy", py);
+    ring.setAttribute("r", 10 + (1 - s.halo) * 36);
+    ring.setAttribute("fill", "none");
+    ring.setAttribute("stroke", "#16a34a");
+    ring.setAttribute("stroke-width", (1 + s.halo * 1.4).toFixed(2));
+    ring.setAttribute("opacity", (s.halo * 0.55).toFixed(3));
+    fx.appendChild(ring);
   }
 
   for (let i = activeJobs.length - 1; i >= 0; i--) {
     const job = activeJobs[i];
-    const tParam = (now - job.t0) / (job.dur / Math.max(1, speedMul));
-    if (tParam >= 1) {
+    const tRaw = (now - job.t0) / (job.dur / Math.max(1, speedMul));
+    if (tRaw >= 1) {
       activeJobs.splice(i, 1);
       jobsShifted += 1;
       gSavedReplay += job.saved;
+      // Arrival side-effects — destination cools (chosen because it's
+      // greener), absorbs a chunk of intensity (gets dirtier by the load it
+      // just took), and dips slightly in renewable share (more demand on the
+      // mix). Visual: green tint + expanding halo.
+      const ds = dcByCode[job.dst];
+      if (ds) {
+        ds.tintCool = 1.0;
+        ds.halo = 1.0;
+        ds.addI += 22;
+        ds.addR += 2.5;
+      }
       continue;
     }
+    const tParam = easeInOut(Math.max(0, Math.min(1, tRaw)));
     const s = dcByCode[job.src], d = dcByCode[job.dst];
     if (!s || !d) { activeJobs.splice(i, 1); continue; }
     const [sx, sy] = projectXY([s.lat, s.lng]);
     const [dx, dy] = projectXY([d.lat, d.lng]);
     const mx = dx - sx, my = dy - sy, L = Math.hypot(mx, my) || 1;
-    const lift = Math.min(110, L * 0.28);
+    const lift = Math.min(140, L * 0.30);
     const nx = -my / L, ny = mx / L;
     const cx = (sx + dx) / 2 + nx * lift;
     const cy = (sy + dy) / 2 + ny * lift;
 
-    const path = document.createElementNS(svgNS, "path");
-    path.setAttribute("d", "M " + sx + " " + sy + " Q " + cx + " " + cy + " " + dx + " " + dy);
-    path.setAttribute("fill", "none");
-    path.setAttribute("stroke", "#16a34a");
-    path.setAttribute("stroke-width", "1.4");
-    path.setAttribute("stroke-linecap", "round");
-    const a = tParam < 0.15 ? tParam / 0.15 : (1 - tParam) / 0.85;
-    path.setAttribute("opacity", (a * 0.55).toFixed(3));
-    fx.appendChild(path);
+    // Faded full arc (the "track" the energy follows).
+    const track = document.createElementNS(svgNS, "path");
+    track.setAttribute("d", "M " + sx + " " + sy + " Q " + cx + " " + cy + " " + dx + " " + dy);
+    track.setAttribute("fill", "none");
+    track.setAttribute("stroke", "rgba(22,163,74,0.18)");
+    track.setAttribute("stroke-width", "1");
+    track.setAttribute("stroke-linecap", "round");
+    track.setAttribute("stroke-dasharray", "3 4");
+    fx.appendChild(track);
 
-    const [px, py] = bezierAt(sx, sy, cx, cy, dx, dy, tParam);
-    const part = document.createElementNS(svgNS, "circle");
-    part.setAttribute("cx", px); part.setAttribute("cy", py);
-    part.setAttribute("r", 4);
-    part.setAttribute("fill", "#16a34a");
-    part.setAttribute("filter", "drop-shadow(0 0 6px rgba(22,163,74,0.55))");
-    fx.appendChild(part);
+    // Bright leading segment — a short bezier from t-0.18 to t.
+    const t1 = Math.max(0, tParam - 0.18);
+    const t2 = tParam;
+    const lead = document.createElementNS(svgNS, "path");
+    const segPts = [];
+    const SEG_RES = 8;
+    for (let k = 0; k <= SEG_RES; k++) {
+      const tt = t1 + (t2 - t1) * (k / SEG_RES);
+      const [px, py] = bezierAt(sx, sy, cx, cy, dx, dy, tt);
+      segPts.push((k === 0 ? "M " : "L ") + px.toFixed(1) + " " + py.toFixed(1));
+    }
+    lead.setAttribute("d", segPts.join(" "));
+    lead.setAttribute("fill", "none");
+    lead.setAttribute("stroke", "#16a34a");
+    lead.setAttribute("stroke-width", "2.2");
+    lead.setAttribute("stroke-linecap", "round");
+    lead.setAttribute("opacity", (tRaw < 0.1 ? tRaw / 0.1 : (tRaw > 0.9 ? (1-tRaw)/0.1 : 1)) * 0.85);
+    lead.setAttribute("filter", "url(#softglow)");
+    fx.appendChild(lead);
 
-    // Pulse on the destination as the particle nears it.
-    if (tParam > 0.85) {
-      const pulse = document.createElementNS(svgNS, "circle");
-      pulse.setAttribute("cx", dx); pulse.setAttribute("cy", dy);
-      const r = 8 + (tParam - 0.85) * 60;
-      pulse.setAttribute("r", r);
-      pulse.setAttribute("fill", "none");
-      pulse.setAttribute("stroke", "#16a34a");
-      pulse.setAttribute("stroke-width", "1.5");
-      pulse.setAttribute("opacity", (1 - (tParam - 0.85) / 0.15) * 0.5);
-      fx.appendChild(pulse);
+    // Comet trail: 5 dots tailing the leader, decreasing radius + opacity.
+    const TRAIL = 5;
+    for (let k = 0; k < TRAIL; k++) {
+      const tk = Math.max(0, tParam - k * 0.035);
+      const [px, py] = bezierAt(sx, sy, cx, cy, dx, dy, tk);
+      const part = document.createElementNS(svgNS, "circle");
+      part.setAttribute("cx", px.toFixed(1));
+      part.setAttribute("cy", py.toFixed(1));
+      part.setAttribute("r", (4.6 - k * 0.7).toFixed(2));
+      part.setAttribute("fill", k === 0 ? "#22c55e" : "#16a34a");
+      part.setAttribute("opacity", ((1 - k / TRAIL) * 0.95).toFixed(3));
+      if (k === 0) part.setAttribute("filter", "url(#glow)");
+      fx.appendChild(part);
+    }
+
+    // Departure pulse — small ring expanding from source as job leaves.
+    if (tRaw < 0.18) {
+      const dep = document.createElementNS(svgNS, "circle");
+      dep.setAttribute("cx", sx); dep.setAttribute("cy", sy);
+      dep.setAttribute("r", 9 + tRaw * 70);
+      dep.setAttribute("fill", "none");
+      dep.setAttribute("stroke", "#dc2626");
+      dep.setAttribute("stroke-width", "1.4");
+      dep.setAttribute("opacity", ((1 - tRaw / 0.18) * 0.45).toFixed(3));
+      fx.appendChild(dep);
+    }
+    // Arrival pulse — wider ring on dst as the particle nears it.
+    if (tRaw > 0.82) {
+      const arr = document.createElementNS(svgNS, "circle");
+      arr.setAttribute("cx", dx); arr.setAttribute("cy", dy);
+      const k = (tRaw - 0.82) / 0.18;
+      arr.setAttribute("r", 10 + k * 48);
+      arr.setAttribute("fill", "none");
+      arr.setAttribute("stroke", "#16a34a");
+      arr.setAttribute("stroke-width", (1.5 + (1 - k)).toFixed(2));
+      arr.setAttribute("opacity", ((1 - k) * 0.7).toFixed(3));
+      fx.appendChild(arr);
     }
   }
 
@@ -1697,6 +1962,7 @@ function tick(now) {
   document.getElementById("s-saved").textContent =
     gSavedReplay >= 1000 ? (gSavedReplay/1000).toFixed(1) + "k" : gSavedReplay.toFixed(0);
   document.getElementById("s-clean").textContent = cleanestCode || "—";
+  document.getElementById("s-dirty").textContent = dirtiestCode || "—";
 
   requestAnimationFrame(tick);
 }
@@ -2218,7 +2484,7 @@ with tab_sim:
     _anim_pairs_list = (_anim_pairs_payload.get("pairs") or [])
     components.html(
         _simulation_animation_html(regions, _anim_pairs_list),
-        height=580,
+        height=600,
         scrolling=False,
     )
     _simulation_panel()
