@@ -43,8 +43,40 @@ REGION_POOL = [
     "SE3", "FI", "NO2", "PT", "IT-NORD",
 ]
 
+# Geographic clusters. Real production jobs almost never have
+# allowed_regions spanning the entire continent — data-residency,
+# latency, and customer-data laws keep most workloads inside one
+# cluster. Drawing ``allowed_regions`` from a single cluster is what
+# bounds the savings to a realistic 25-45% range; without it the
+# optimizer routes every job to FR or NO2 and the saved-by-routing
+# headline shoots above 80%, which oversells GreenShift.
+REGION_CLUSTERS: list[list[str]] = [
+    # Iberia + south-west — Atlantic-facing clean grids.
+    ["FR", "ES", "PT"],
+    # Central / Benelux — mixed gas + nuclear + interconnects.
+    ["DE", "NL", "BE", "DK1"],
+    # Nordic — heavy hydro + nuclear, very clean.
+    ["SE3", "FI", "NO2", "DK1"],
+    # British Isles + neighbours.
+    ["GB", "NL", "FR"],
+    # Eastern + Italy — coal-leaning baseload.
+    ["PL", "DE", "IT-NORD"],
+]
+
 PRIORITIES = ["low", "low", "medium", "medium", "high"]
 GPUS = [None, None, None, None, "A100"]
+
+# Distribution of baseline scheduler strategies. Real production load
+# balancers mix policies — some teams pin to source for data-locality,
+# others round-robin for fairness, others least-loaded for utilization.
+# Modelling 100% source_pin made GreenShift look ~85% better on the
+# cumulative chart, which is unrealistic; mixing brings the headline
+# closer to what an honest A/B against a real fleet would show.
+BASELINE_STRATEGIES = (
+    ["source_pin"]   * 40 +
+    ["round_robin"]  * 35 +
+    ["least_loaded"] * 25
+)
 
 # Default cadence — 1 job every ~10s on average. Each job triggers TWO
 # orchestrator.run calls (baseline + greenshift), so wall-clock load is
@@ -82,8 +114,11 @@ def _synth_job(base_id: str, mode: str) -> JobManifest:
     the source isn't allowed. Otherwise pinning would always succeed and
     the comparison would understate GreenShift's value.
     """
-    pool_size = random.randint(3, min(6, len(REGION_POOL)))
-    allowed = random.sample(REGION_POOL, pool_size)
+    cluster = random.choice(REGION_CLUSTERS)
+    # Keep allowed inside the cluster — geographic coherence matters
+    # for data-residency / latency. Take 2-4 regions from the cluster.
+    pool_size = random.randint(2, min(4, len(cluster)))
+    allowed = random.sample(cluster, pool_size)
     source = random.choice(allowed)
     deadline_h = random.randint(2, 24)
 
@@ -102,7 +137,7 @@ def _synth_job(base_id: str, mode: str) -> JobManifest:
         priority=random.choice(PRIORITIES),
         team=random.choice(TEAMS),
         mode=mode,  # type: ignore[arg-type]
-        scheduler_strategy="source_pin",  # default LB strawman
+        scheduler_strategy=random.choice(BASELINE_STRATEGIES),
     )
 
 
