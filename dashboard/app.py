@@ -490,7 +490,7 @@ def _client() -> httpx.Client:
 def fetch_live() -> dict[str, Any] | None:
     try:
         with _client() as c:
-            r = c.get("/live")
+            r = c.get("/live", timeout=60.0)
             r.raise_for_status()
             return r.json()
     except httpx.HTTPError:
