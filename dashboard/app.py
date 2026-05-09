@@ -18,6 +18,8 @@ Design notes:
 from __future__ import annotations
 
 import os
+import textwrap
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -28,9 +30,58 @@ import plotly.graph_objects as go
 import pydeck as pdk
 import streamlit as st
 
+import sys as _sys
+_sys.path.insert(0, str(Path(__file__).resolve().parent))
+import cache as disk_cache  # noqa: E402  (sibling module; Streamlit run as script)
+
 API_URL = os.getenv("GREENSHIFT_API", "http://localhost:8000")
-HTTP_TIMEOUT = 8.0
+# Aggressive default — we have a disk fallback for every endpoint, so
+# blocking the UI for 8s per slow call is worse than serving stale.
+HTTP_TIMEOUT = 4.0
+SUSTAIN_TIMEOUT = 8.0  # /sustainability is the heavy one
 TEAMS = ["platform", "research", "data", "ml"]
+
+# Per-key staleness in seconds. Populated by ``fetch_*`` when serving from
+# the on-disk fallback cache; ``None`` (or absent) means the data we just
+# returned was fetched fresh from the API. Read by the top bar to decide
+# whether to render the "showing cached" indicator.
+_STALENESS: dict[str, float | None] = {}
+
+# Per-key failure backoff. After an upstream call fails we record the
+# timestamp and skip retrying that endpoint for ``BACKOFF_SECONDS`` —
+# otherwise every Streamlit rerun (driven by widget interaction) would
+# block another HTTP_TIMEOUT seconds on the same dead endpoint, which is
+# what makes the dashboard feel like it "never loads". During the backoff
+# window we serve from the disk cache.
+_FAILURE_AT: dict[str, float] = {}
+BACKOFF_SECONDS = 30.0
+
+
+def _in_backoff(key: str) -> bool:
+    last = _FAILURE_AT.get(key)
+    if last is None:
+        return False
+    import time as _t
+    return (_t.time() - last) < BACKOFF_SECONDS
+
+
+def _mark_failure(key: str) -> None:
+    import time as _t
+    _FAILURE_AT[key] = _t.time()
+
+
+# Per-key timing — last successful call duration (seconds). Surfaced in the
+# top bar so we can see exactly how slow each upstream is, and used by the
+# progress text so the user knows what to expect on the next fetch.
+_TIMINGS: dict[str, float] = {}
+
+
+def _record_timing(key: str, seconds: float) -> None:
+    _TIMINGS[key] = seconds
+
+
+def last_timing(key: str) -> float | None:
+    return _TIMINGS.get(key)
 
 # Carbon-intensity color ramp (gCO2/kWh -> RGB). Tuned so the eye reads
 # "very clean" as a saturated lime and "very dirty" as red, with amber in
@@ -66,32 +117,57 @@ st.set_page_config(
 
 THEME_CSS = """
 <style>
-@import url('https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,300;12..96,400;12..96,500;12..96,600;12..96,700;12..96,800&family=JetBrains+Mono:ital,wght@0,300;0,400;0,500;0,600;0,700;1,400&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,300;12..96,400;12..96,500;12..96,600;12..96,700;12..96,800&family=Instrument+Serif:ital@0;1&family=JetBrains+Mono:ital,wght@0,300;0,400;0,500;0,600;0,700;1,400&display=swap');
 
 :root {
-    --bg-0:        #07080b;
-    --bg-1:        #0d1014;
-    --bg-2:        #12161c;
-    --bg-3:        #1a1f28;
-    --line:        #1f2632;
-    --line-soft:   #161b23;
-    --text-1:      #f3f6fa;
-    --text-2:      #a8b2c1;
-    --text-3:      #6b7585;
-    --text-4:      #424b59;
-    --acc-clean:   #bef264;
-    --acc-bright:  #d9f99d;
-    --acc-warn:    #fbbf24;
-    --acc-alert:   #f87171;
-    --acc-cool:    #38bdf8;
-    --acc-violet:  #c4b5fd;
+    /* Light SaaS surface stack — off-white page, pure white cards, slightly
+       tinted divider. Cards get separation from the page via shadow + border,
+       not a tonal contrast. */
+    --bg-0:        #f6f7fb;     /* page background (slight cool grey) */
+    --bg-1:        #ffffff;     /* card / panel surface */
+    --bg-2:        #fbfcfe;     /* secondary surface */
+    --bg-3:        #eef1f6;     /* subtle inner tracks (meters, divider tiles) */
+    /* Borders are slate at low opacity so they sit gently on white. */
+    --line:        rgba(15,23,42,0.08);
+    --line-soft:   rgba(15,23,42,0.04);
+    --text-1:      #0f172a;     /* slate-900 — primary copy */
+    --text-2:      #475569;     /* slate-600 — secondary */
+    --text-3:      #94a3b8;     /* slate-400 — tertiary / labels */
+    --text-4:      #cbd5e1;     /* slate-300 — quiet */
+    /* Saturated accents that read clearly against white surfaces. The
+       brand stays lime; violet/sky/pink round out the chart palette. */
+    --acc-clean:   #65a30d;     /* lime-700 */
+    --acc-bright:  #84cc16;     /* lime-500 — fills/gradients */
+    --acc-warn:    #f59e0b;     /* amber-500 */
+    --acc-alert:   #dc2626;     /* red-600 */
+    --acc-cool:    #0ea5e9;     /* sky-500 */
+    --acc-violet:  #7c3aed;     /* violet-600 */
+    --acc-magenta: #db2777;     /* pink-600 */
+    /* Glows used in subtle drop shadows; lighter on white. */
+    --glow-clean:  rgba(132,204,22,0.30);
+    --glow-violet: rgba(124,58,237,0.22);
+    --glow-cool:   rgba(14,165,233,0.22);
     --display:     'Bricolage Grotesque', ui-sans-serif, system-ui, sans-serif;
+    --serif:       'Instrument Serif', ui-serif, Georgia, 'Times New Roman', serif;
     --mono:        'JetBrains Mono', ui-monospace, 'SF Mono', Menlo, monospace;
+    --r-sm:        8px;
+    --r-md:        14px;
+    --r-lg:        20px;
+    --r-pill:      999px;
+    /* Layered card shadow used across surfaces. Tinted toward navy ink
+       (sogoodai pattern) — never pure black on light bg. */
+    --shadow-1:    0 1px 2px rgba(27,42,74,0.04), 0 8px 24px -12px rgba(27,42,74,0.10);
+    --shadow-2:    0 1px 2px rgba(27,42,74,0.05), 0 18px 36px -16px rgba(27,42,74,0.16);
+    --shadow-hero: 0 12px 40px -12px rgba(27,42,74,0.28);
 }
 
 /* --- App chrome --- */
 html, body, [class*="stApp"] {
-    background: var(--bg-0);
+    background:
+        radial-gradient(1100px 700px at 12% -10%, rgba(124,58,237,0.06), transparent 60%),
+        radial-gradient(1300px 800px at 95% 5%, rgba(132,204,22,0.06), transparent 65%),
+        radial-gradient(900px 600px at 50% 110%, rgba(14,165,233,0.05), transparent 70%),
+        var(--bg-0);
     color: var(--text-1);
     font-family: var(--display);
     font-feature-settings: "ss01", "ss02", "cv02";
@@ -113,9 +189,14 @@ section.main > div.block-container {
     grid-template-columns: auto 1fr auto;
     gap: 1.4rem;
     align-items: center;
-    padding: 0.6rem 0 1rem 0;
-    border-bottom: 1px solid var(--line);
+    padding: 0.9rem 1.2rem;
     margin-bottom: 1.5rem;
+    background: rgba(255,255,255,0.85);
+    border: 1px solid var(--line);
+    border-radius: var(--r-lg);
+    backdrop-filter: blur(14px) saturate(130%);
+    -webkit-backdrop-filter: blur(14px) saturate(130%);
+    box-shadow: var(--shadow-1);
 }
 .gs-mark {
     display: flex; align-items: center; gap: 0.7rem;
@@ -127,11 +208,16 @@ section.main > div.block-container {
 }
 .gs-mark .gs-mark-dot {
     width: 14px; height: 14px; border-radius: 50%;
-    background: var(--acc-clean);
-    box-shadow: 0 0 14px var(--acc-clean), 0 0 30px rgba(190,242,100,0.35);
+    background: radial-gradient(circle at 30% 30%, var(--acc-bright), var(--acc-clean) 70%);
+    box-shadow:
+        0 0 0 3px rgba(132,204,22,0.18),
+        0 4px 12px var(--glow-clean);
 }
 .gs-mark .gs-mark-shift {
-    color: var(--acc-clean);
+    background: linear-gradient(95deg, var(--acc-clean) 0%, var(--acc-violet) 100%);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
     font-style: italic;
     font-weight: 500;
 }
@@ -152,17 +238,21 @@ section.main > div.block-container {
     letter-spacing: 0.12em;
     text-transform: uppercase;
     color: var(--text-2);
+    padding: 0.45rem 0.85rem;
+    background: var(--bg-1);
+    border: 1px solid var(--line);
+    border-radius: var(--r-pill);
 }
 .gs-status .gs-pulse {
     width: 8px; height: 8px; border-radius: 50%;
     background: var(--acc-clean);
-    box-shadow: 0 0 0 0 rgba(190,242,100,0.7);
+    box-shadow: 0 0 0 0 rgba(201,240,107,0.7);
     animation: gs-pulse 2.2s infinite cubic-bezier(0.4, 0, 0.6, 1);
 }
 @keyframes gs-pulse {
-    0%   { box-shadow: 0 0 0 0 rgba(190,242,100,0.55); }
-    70%  { box-shadow: 0 0 0 10px rgba(190,242,100,0); }
-    100% { box-shadow: 0 0 0 0 rgba(190,242,100,0); }
+    0%   { box-shadow: 0 0 0 0 rgba(201,240,107,0.55); }
+    70%  { box-shadow: 0 0 0 10px rgba(201,240,107,0); }
+    100% { box-shadow: 0 0 0 0 rgba(201,240,107,0); }
 }
 
 /* --- Section headings --- */
@@ -170,22 +260,37 @@ section.main > div.block-container {
     display: flex; align-items: baseline; justify-content: space-between;
     gap: 1rem;
     margin: 2.4rem 0 1rem 0;
-    padding-bottom: 0.45rem;
+    padding-bottom: 0.55rem;
     border-bottom: 1px solid var(--line-soft);
+    position: relative;
+}
+.gs-section::after {
+    content: ""; position: absolute; left: 0; bottom: -1px;
+    width: 64px; height: 1px;
+    background: linear-gradient(90deg, var(--acc-clean), transparent);
 }
 .gs-section:first-child { margin-top: 0; }
 .gs-section h2 {
     font-family: var(--display);
     font-weight: 700;
-    font-size: 1.55rem;
+    font-size: clamp(1.4rem, 2.4vw, 1.75rem);
     letter-spacing: -0.025em;
     margin: 0;
     color: var(--text-1);
+    line-height: 1.1;
+}
+.gs-section h2 em {
+    font-family: var(--serif);
+    font-style: italic;
+    font-weight: 400;
+    font-size: 1.06em;
+    letter-spacing: -0.015em;
+    color: var(--acc-violet);
 }
 .gs-section .gs-eyebrow {
     font-family: var(--mono);
-    font-size: 0.7rem;
-    letter-spacing: 0.22em;
+    font-size: 0.68rem;
+    letter-spacing: 0.18em;
     text-transform: uppercase;
     color: var(--text-3);
 }
@@ -194,49 +299,82 @@ section.main > div.block-container {
 .gs-kpis {
     display: grid;
     grid-template-columns: repeat(4, 1fr);
-    gap: 0;
-    border: 1px solid var(--line);
-    border-radius: 6px;
-    overflow: hidden;
-    background: linear-gradient(180deg, var(--bg-1) 0%, var(--bg-2) 100%);
+    gap: 0.7rem;
+    border: none;
+    border-radius: var(--r-lg);
+    overflow: visible;
+    background: transparent;
 }
 .gs-kpi {
-    padding: 1.05rem 1.25rem;
-    border-right: 1px solid var(--line);
+    padding: 1.15rem 1.25rem 1.2rem 1.25rem;
+    border: 1px solid var(--line);
+    border-radius: var(--r-md);
     position: relative;
+    background: var(--bg-1);
+    box-shadow: var(--shadow-1);
+    overflow: hidden;
+    min-width: 0;
+    transition: border-color 0.25s ease, transform 0.25s ease, box-shadow 0.25s ease;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    min-height: 130px;
 }
-.gs-kpi:last-child { border-right: none; }
+.gs-kpi:hover {
+    border-color: rgba(15,23,42,0.12);
+    transform: translateY(-2px);
+    box-shadow: var(--shadow-2);
+}
+.gs-kpi::before {
+    content: ""; position: absolute; inset: 0;
+    background: radial-gradient(420px 140px at 100% 0%, rgba(132,204,22,0.07), transparent 60%);
+    pointer-events: none;
+}
+.gs-kpi:last-child { border-right: 1px solid var(--line); }
 .gs-kpi .gs-kpi-label {
     font-family: var(--mono);
     font-size: 0.66rem;
-    letter-spacing: 0.22em;
+    letter-spacing: 0.18em;
     text-transform: uppercase;
     color: var(--text-3);
-    margin-bottom: 0.35rem;
+    margin-bottom: 0.5rem;
+    position: relative;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
 }
 .gs-kpi .gs-kpi-value {
     font-family: var(--display);
     font-weight: 700;
-    font-size: 2.1rem;
-    line-height: 1;
+    font-size: clamp(1.65rem, 2vw, 2.15rem);
+    line-height: 1.05;
     letter-spacing: -0.035em;
     color: var(--text-1);
-    display: flex; align-items: baseline; gap: 0.3rem;
+    display: flex; align-items: baseline; gap: 0.32rem;
+    position: relative;
+    white-space: nowrap;
+    min-width: 0;
+    font-variant-numeric: tabular-nums;
 }
 .gs-kpi .gs-kpi-unit {
     font-family: var(--mono);
-    font-weight: 400;
-    font-size: 0.7rem;
-    letter-spacing: 0.12em;
+    font-weight: 500;
+    font-size: 0.66rem;
+    letter-spacing: 0.1em;
     text-transform: uppercase;
     color: var(--text-3);
+    flex-shrink: 0;
 }
 .gs-kpi .gs-kpi-sub {
     font-family: var(--mono);
-    font-size: 0.7rem;
+    font-size: 0.68rem;
     color: var(--text-2);
-    margin-top: 0.4rem;
+    margin-top: 0.5rem;
     letter-spacing: 0.04em;
+    position: relative;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
 }
 .gs-kpi.is-clean .gs-kpi-value { color: var(--acc-clean); }
 .gs-kpi.is-warn  .gs-kpi-value { color: var(--acc-warn); }
@@ -247,80 +385,104 @@ section.main > div.block-container {
 .gs-grid {
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
-    gap: 0.85rem;
+    gap: 1rem;
 }
 .gs-card {
-    background: linear-gradient(180deg, var(--bg-1) 0%, var(--bg-2) 100%);
+    background: var(--bg-1);
     border: 1px solid var(--line);
-    border-radius: 6px;
-    padding: 0.95rem 1rem 1rem 1rem;
+    border-radius: var(--r-md);
+    padding: 1.05rem 1.1rem 1.1rem 1.1rem;
     position: relative;
     overflow: hidden;
-    transition: border-color 0.2s ease, transform 0.2s ease;
+    transition: border-color 0.25s ease, transform 0.25s ease, box-shadow 0.25s ease;
+    box-shadow: var(--shadow-1);
 }
 .gs-card:hover {
-    border-color: var(--bg-3);
-    transform: translateY(-1px);
+    border-color: rgba(15,23,42,0.14);
+    transform: translateY(-2px);
+    box-shadow:
+        var(--shadow-2),
+        0 0 0 1px color-mix(in srgb, var(--ramp-color, rgba(15,23,42,0.12)) 28%, transparent);
 }
 .gs-card::before {
     content: "";
     position: absolute; top: 0; left: 0; right: 0; height: 2px;
-    background: var(--ramp-color, var(--text-4));
-    box-shadow: 0 0 14px var(--ramp-color, transparent);
+    background: linear-gradient(90deg,
+        transparent,
+        var(--ramp-color, var(--text-4)) 30%,
+        var(--ramp-color, var(--text-4)) 70%,
+        transparent);
+    box-shadow: 0 0 18px var(--ramp-color, transparent);
+    opacity: 0.95;
 }
 .gs-card.is-stale { opacity: 0.65; }
 .gs-card.is-stale::after {
-    content: "STALE"; position: absolute; top: 0.5rem; right: 0.7rem;
+    content: "STALE"; position: absolute; top: 0.6rem; right: 0.7rem;
     font-family: var(--mono); font-size: 0.58rem; letter-spacing: 0.18em;
     color: var(--acc-warn);
-    border: 1px solid var(--acc-warn);
-    border-radius: 2px; padding: 1px 5px;
+    background: rgba(251,191,36,0.08);
+    border: 1px solid rgba(251,191,36,0.4);
+    border-radius: var(--r-pill); padding: 2px 8px;
 }
 .gs-card .gs-card-head {
     display: flex; align-items: baseline; justify-content: space-between;
     gap: 0.5rem;
     margin-bottom: 0.85rem;
+    min-width: 0;
 }
+.gs-card .gs-card-head > div:first-child { min-width: 0; flex: 1; }
 .gs-card .gs-card-code {
     font-family: var(--mono);
     font-weight: 600;
-    font-size: 0.68rem;
-    letter-spacing: 0.22em;
+    font-size: 0.66rem;
+    letter-spacing: 0.18em;
     color: var(--text-3);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
 }
 .gs-card .gs-card-name {
     font-family: var(--display);
     font-weight: 700;
-    font-size: 1.1rem;
-    letter-spacing: -0.02em;
+    font-size: 1.12rem;
+    letter-spacing: -0.025em;
     color: var(--text-1);
-    line-height: 1.05;
+    line-height: 1.15;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
 }
 .gs-card .gs-card-flag {
-    font-size: 0.95rem;
+    font-size: 0.7rem;
     font-family: var(--mono);
     color: var(--text-3);
-    letter-spacing: 0.05em;
+    letter-spacing: 0.04em;
+    flex-shrink: 0;
+    font-variant-numeric: tabular-nums;
 }
 .gs-card .gs-headline {
     display: flex; align-items: baseline; gap: 0.5rem;
     margin: 0.2rem 0 0.9rem 0;
+    position: relative;
+    min-width: 0;
 }
 .gs-card .gs-headline-num {
     font-family: var(--display);
     font-weight: 800;
-    font-size: 2.55rem;
+    font-size: clamp(2.1rem, 4vw, 2.7rem);
     letter-spacing: -0.045em;
-    line-height: 0.95;
+    line-height: 1;
     color: var(--ramp-color, var(--text-1));
-    text-shadow: 0 0 22px color-mix(in srgb, var(--ramp-color, transparent) 35%, transparent);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
 }
 .gs-card .gs-headline-unit {
     font-family: var(--mono);
     font-size: 0.62rem;
-    letter-spacing: 0.18em;
+    letter-spacing: 0.16em;
     text-transform: uppercase;
     color: var(--text-3);
+    flex-shrink: 0;
 }
 .gs-card .gs-source {
     font-family: var(--mono);
@@ -332,19 +494,31 @@ section.main > div.block-container {
 }
 .gs-card .gs-source .gs-tag {
     color: var(--text-2);
-    border: 1px solid var(--line);
-    border-radius: 2px;
-    padding: 1px 6px;
+    background: var(--bg-3);
+    border: 1px solid var(--line-soft);
+    border-radius: var(--r-pill);
+    padding: 2px 8px;
 }
-.gs-card .gs-source .gs-tag.live { color: var(--acc-clean); border-color: rgba(190,242,100,0.4); }
-.gs-card .gs-source .gs-tag.fb   { color: var(--acc-warn); border-color: rgba(251,191,36,0.4); }
+.gs-card .gs-source .gs-tag.live {
+    color: #3f6212;
+    background: rgba(132,204,22,0.14);
+    border-color: rgba(132,204,22,0.32);
+}
+.gs-card .gs-source .gs-tag.fb {
+    color: #92400e;
+    background: rgba(245,158,11,0.14);
+    border-color: rgba(245,158,11,0.32);
+}
 .gs-card .gs-meter {
-    height: 4px; background: var(--bg-3); border-radius: 2px;
-    overflow: hidden; margin: 0.4rem 0 0.85rem 0;
+    height: 6px; background: var(--bg-3);
+    border-radius: var(--r-pill);
+    overflow: hidden; margin: 0.4rem 0 0.9rem 0;
+    position: relative;
 }
 .gs-card .gs-meter > span {
     display: block; height: 100%;
-    background: linear-gradient(90deg, var(--acc-clean), var(--acc-warn));
+    background: linear-gradient(90deg, var(--acc-bright), var(--acc-warn));
+    border-radius: var(--r-pill);
 }
 .gs-card .gs-rows {
     display: grid;
@@ -368,44 +542,64 @@ section.main > div.block-container {
 .gs-card .gs-row .gs-v.clean { color: var(--acc-clean); }
 .gs-card .gs-narrative {
     font-family: var(--display);
-    font-size: 0.78rem;
+    font-size: 0.8rem;
     color: var(--text-2);
-    line-height: 1.45;
-    margin: 0.85rem 0 0.4rem 0;
-    padding-top: 0.7rem;
+    line-height: 1.5;
+    margin: 0.95rem 0 0.4rem 0;
+    padding: 0.8rem 0.9rem 0 0.9rem;
     border-top: 1px solid var(--line-soft);
+    border-left: 2px solid color-mix(in srgb, var(--ramp-color, var(--acc-clean)) 50%, transparent);
     font-style: italic;
 }
 .gs-card .gs-flags {
-    display: flex; gap: 0.3rem; flex-wrap: wrap;
-    margin-top: 0.6rem;
+    display: flex; gap: 0.35rem; flex-wrap: wrap;
+    margin-top: 0.65rem;
+    position: relative;
 }
 .gs-card .gs-flag {
     font-family: var(--mono);
     font-size: 0.58rem;
     letter-spacing: 0.18em;
     text-transform: uppercase;
-    padding: 2px 7px;
-    border-radius: 2px;
-    border: 1px solid var(--line);
-    color: var(--text-3);
+    padding: 3px 9px;
+    border-radius: var(--r-pill);
+    background: var(--bg-3);
+    border: 1px solid var(--line-soft);
+    color: var(--text-2);
 }
-.gs-card .gs-flag.neg   { color: var(--acc-cool); border-color: rgba(56,189,248,0.45); }
-.gs-card .gs-flag.low   { color: var(--acc-clean); border-color: rgba(190,242,100,0.45); }
-.gs-card .gs-flag.gpu   { color: var(--acc-violet); border-color: rgba(196,181,253,0.45); }
+.gs-card .gs-flag.neg   {
+    color: #075985;
+    background: rgba(14,165,233,0.14);
+    border-color: rgba(14,165,233,0.32);
+}
+.gs-card .gs-flag.low   {
+    color: #3f6212;
+    background: rgba(132,204,22,0.16);
+    border-color: rgba(132,204,22,0.34);
+}
+.gs-card .gs-flag.gpu   {
+    color: #5b21b6;
+    background: rgba(124,58,237,0.12);
+    border-color: rgba(124,58,237,0.32);
+}
 .gs-card .gs-flag.idx   { color: var(--text-2); }
 
 /* --- Legend strip --- */
 .gs-legend {
-    display: flex; align-items: center; gap: 0.5rem;
+    display: flex; align-items: center; gap: 0.6rem;
     font-family: var(--mono);
     font-size: 0.62rem;
     letter-spacing: 0.16em;
     text-transform: uppercase;
-    color: var(--text-3);
+    color: var(--text-2);
+    padding: 0.5rem 0.9rem;
+    background: var(--bg-1);
+    border: 1px solid var(--line);
+    border-radius: var(--r-pill);
+    box-shadow: var(--shadow-1);
 }
 .gs-legend .gs-bar {
-    height: 8px; width: 220px; border-radius: 4px;
+    height: 8px; width: 220px; border-radius: var(--r-pill);
     background: linear-gradient(90deg,
         rgb(34,197,94) 0%,
         rgb(132,204,22) 18%,
@@ -418,24 +612,37 @@ section.main > div.block-container {
 
 /* --- Streamlit widget tweaks --- */
 .stTabs [data-baseweb="tab-list"] {
-    gap: 0; border-bottom: 1px solid var(--line);
-    margin-bottom: 0.5rem;
+    gap: 0.35rem;
+    border-bottom: none;
+    margin-bottom: 0.75rem;
+    padding: 0.35rem;
+    background: var(--bg-1);
+    border: 1px solid var(--line);
+    border-radius: var(--r-pill);
+    display: inline-flex;
+    box-shadow: var(--shadow-1);
 }
 .stTabs [data-baseweb="tab"] {
     background: transparent;
     color: var(--text-3);
     font-family: var(--mono);
-    font-size: 0.74rem;
-    letter-spacing: 0.18em;
+    font-size: 0.72rem;
+    letter-spacing: 0.16em;
     text-transform: uppercase;
-    border-radius: 0;
-    border-bottom: 2px solid transparent;
-    padding: 0.6rem 1.1rem;
+    border-radius: var(--r-pill);
+    border-bottom: none;
+    padding: 0.55rem 1.15rem;
+    transition: color 0.2s ease, background 0.2s ease;
+}
+.stTabs [data-baseweb="tab"]:hover {
+    color: var(--text-1);
+    background: var(--bg-3);
 }
 .stTabs [aria-selected="true"] {
-    color: var(--text-1);
-    border-bottom-color: var(--acc-clean);
-    background: transparent;
+    color: #1a2e05;
+    background: linear-gradient(95deg, var(--acc-bright) 0%, #bef264 100%);
+    box-shadow: 0 4px 12px var(--glow-clean);
+    font-weight: 600;
 }
 .stRadio > label, .stSelectbox > label {
     font-family: var(--mono);
@@ -457,19 +664,59 @@ section.main > div.block-container {
     text-transform: uppercase;
     color: var(--text-3);
 }
-[data-testid="stDataFrame"] { border: 1px solid var(--line); border-radius: 4px; }
+[data-testid="stDataFrame"] {
+    border: 1px solid var(--line);
+    border-radius: var(--r-md);
+    overflow: hidden;
+}
 
-/* --- Subtle grid backdrop --- */
+/* Buttons match Tesla-style chip aesthetic — clean white pill with crisp border. */
+.stButton > button, .stDownloadButton > button {
+    background: var(--bg-1);
+    color: var(--text-1);
+    border: 1px solid var(--line);
+    border-radius: var(--r-pill);
+    font-family: var(--mono);
+    font-size: 0.72rem;
+    letter-spacing: 0.18em;
+    text-transform: uppercase;
+    padding: 0.55rem 1.1rem;
+    transition: all 0.2s ease;
+    box-shadow: var(--shadow-1);
+}
+.stButton > button:hover, .stDownloadButton > button:hover {
+    border-color: rgba(132,204,22,0.55);
+    color: var(--acc-clean);
+    box-shadow: var(--shadow-2);
+}
+
+/* --- Ambient backdrop ---
+   Very soft pastel cloud — barely-there atmospheric tint behind the content. */
 .gs-backdrop {
     position: fixed; inset: 0; pointer-events: none; z-index: 0;
-    background-image:
-        radial-gradient(rgba(190,242,100,0.04) 1px, transparent 1px),
-        radial-gradient(rgba(56,189,248,0.025) 1px, transparent 1px);
-    background-size: 56px 56px, 28px 28px;
-    background-position: 0 0, 14px 14px;
-    mask-image: radial-gradient(ellipse at top, black 30%, transparent 80%);
+    background:
+        radial-gradient(680px 420px at 8% 20%, rgba(132,204,22,0.07), transparent 70%),
+        radial-gradient(720px 460px at 92% 16%, rgba(124,58,237,0.06), transparent 70%),
+        radial-gradient(900px 540px at 50% 100%, rgba(14,165,233,0.05), transparent 75%);
+    filter: blur(8px);
+    animation: gs-drift 22s ease-in-out infinite alternate;
+}
+@keyframes gs-drift {
+    0%   { transform: translate3d(0, 0, 0) scale(1); }
+    100% { transform: translate3d(-1.5%, 1%, 0) scale(1.04); }
 }
 section.main > div.block-container { position: relative; z-index: 1; }
+
+/* Scrollbar polish for the long pages. */
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb {
+    background: rgba(15,23,42,0.18);
+    border-radius: var(--r-pill);
+    border: 2px solid transparent;
+    background-clip: padding-box;
+}
+::-webkit-scrollbar-thumb:hover { background: rgba(132,204,22,0.5); background-clip: padding-box; }
 
 </style>
 """
@@ -486,61 +733,198 @@ def _client() -> httpx.Client:
     return httpx.Client(base_url=API_URL, timeout=HTTP_TIMEOUT)
 
 
+# Each ``_*_fresh`` helper is the actual upstream call and is wrapped in
+# ``@st.cache_data`` so within a hot Streamlit session we don't re-hit the
+# API on every rerun. On success we also persist the payload to disk via
+# ``disk_cache``. The public ``fetch_*`` wrappers below catch failures and
+# fall back to whatever the disk cache last saw — so the UI keeps showing
+# the previous snapshot instead of blanking out while the API is slow or
+# down. Staleness (in seconds) is recorded in ``_STALENESS`` so the top
+# bar can flag cached data without changing call sites.
+
 @st.cache_data(ttl=45, show_spinner=False)
-def fetch_live() -> dict[str, Any] | None:
-    try:
-        with _client() as c:
-            r = c.get("/live")
-            r.raise_for_status()
-            return r.json()
-    except httpx.HTTPError:
-        return None
+def _live_fresh() -> dict[str, Any]:
+    import time as _t
+    t0 = _t.monotonic()
+    with _client() as c:
+        r = c.get("/live")
+        r.raise_for_status()
+        data = r.json()
+    _record_timing("live", _t.monotonic() - t0)
+    disk_cache.save("live", data)
+    return data
 
 
 @st.cache_data(ttl=60, show_spinner=False)
-def fetch_sustainability() -> dict[str, Any] | None:
-    try:
-        with _client() as c:
-            r = c.get("/sustainability", timeout=30.0)
-            r.raise_for_status()
-            return r.json()
-    except httpx.HTTPError:
-        return None
+def _sustainability_fresh() -> dict[str, Any]:
+    import time as _t
+    t0 = _t.monotonic()
+    with _client() as c:
+        r = c.get("/sustainability", timeout=SUSTAIN_TIMEOUT)
+        r.raise_for_status()
+        data = r.json()
+    _record_timing("sustainability", _t.monotonic() - t0)
+    disk_cache.save("sustainability", data)
+    return data
 
 
 @st.cache_data(ttl=20, show_spinner=False)
-def fetch_load() -> dict[str, Any] | None:
-    try:
-        with _client() as c:
-            r = c.get("/load")
-            r.raise_for_status()
-            return r.json()
-    except httpx.HTTPError:
-        return None
+def _load_fresh() -> dict[str, Any]:
+    import time as _t
+    t0 = _t.monotonic()
+    with _client() as c:
+        r = c.get("/load")
+        r.raise_for_status()
+        data = r.json()
+    _record_timing("load", _t.monotonic() - t0)
+    disk_cache.save("load", data)
+    return data
 
 
 @st.cache_data(ttl=20, show_spinner=False)
-def fetch_decisions(team: str | None = None, limit: int = 1) -> list[dict[str, Any]]:
+def _decisions_fresh(team: str | None, limit: int) -> list[dict[str, Any]]:
+    import time as _t
+    t0 = _t.monotonic()
     params: dict[str, Any] = {"limit": limit}
     if team:
         params["team"] = team
+    with _client() as c:
+        r = c.get("/decisions", params=params)
+        r.raise_for_status()
+        data = r.json()
+    _record_timing("decisions", _t.monotonic() - t0)
+    disk_cache.save(f"decisions::{team or '_'}::{limit}", data)
+    return data
+
+
+def _from_disk(key: str) -> Any | None:
+    cached = disk_cache.load(key)
+    if cached is None:
+        _STALENESS[key] = None
+        return None
+    data, age = cached
+    _STALENESS[key] = age
+    return data
+
+
+def fetch_live() -> dict[str, Any] | None:
+    if _in_backoff("live"):
+        return _from_disk("live")
     try:
-        with _client() as c:
-            r = c.get("/decisions", params=params)
-            r.raise_for_status()
-            return r.json()
-    except httpx.HTTPError:
-        return []
+        result = _live_fresh()
+        _STALENESS["live"] = None
+        return result
+    except (httpx.HTTPError, Exception):
+        _mark_failure("live")
+        return _from_disk("live")
+
+
+def fetch_sustainability() -> dict[str, Any] | None:
+    if _in_backoff("sustainability"):
+        return _from_disk("sustainability")
+    try:
+        result = _sustainability_fresh()
+        _STALENESS["sustainability"] = None
+        return result
+    except (httpx.HTTPError, Exception):
+        _mark_failure("sustainability")
+        return _from_disk("sustainability")
+
+
+def fetch_load() -> dict[str, Any] | None:
+    if _in_backoff("load"):
+        return _from_disk("load")
+    try:
+        result = _load_fresh()
+        _STALENESS["load"] = None
+        return result
+    except (httpx.HTTPError, Exception):
+        _mark_failure("load")
+        return _from_disk("load")
+
+
+def fetch_decisions(team: str | None = None, limit: int = 1) -> list[dict[str, Any]]:
+    key = f"decisions::{team or '_'}::{limit}"
+    try:
+        result = _decisions_fresh(team, limit)
+        _STALENESS[key] = None
+        return result
+    except (httpx.HTTPError, Exception):
+        return _from_disk(key) or []
 
 
 def fetch_budget(team: str) -> dict[str, Any] | None:
+    key = f"budget::{team}"
     try:
         with _client() as c:
             r = c.get(f"/budgets/{team}")
             r.raise_for_status()
+            data = r.json()
+        disk_cache.save(key, data)
+        _STALENESS[key] = None
+        return data
+    except (httpx.HTTPError, Exception):
+        return _from_disk(key)
+
+
+# Simulation endpoints — uncached because the user wants live counters.
+def fetch_simulation_state() -> dict[str, Any] | None:
+    try:
+        with _client() as c:
+            r = c.get("/simulation/state")
+            r.raise_for_status()
             return r.json()
-    except httpx.HTTPError:
+    except (httpx.HTTPError, Exception):
         return None
+
+
+def fetch_simulation_pairs(hours: int = 6, limit: int = 50) -> dict[str, Any] | None:
+    try:
+        with _client() as c:
+            r = c.get("/simulation/pairs", params={"hours": hours, "limit": limit})
+            r.raise_for_status()
+            return r.json()
+    except (httpx.HTTPError, Exception):
+        return None
+
+
+@st.cache_data(ttl=45, show_spinner=False)
+def fetch_simulation_insights(hours: int = 6) -> dict[str, Any] | None:
+    """LLM-narrated insights — cached for 45s so the chain isn't hit on every rerun."""
+    try:
+        with _client() as c:
+            r = c.get("/simulation/insights", params={"hours": hours}, timeout=45.0)
+            r.raise_for_status()
+            return r.json()
+    except (httpx.HTTPError, Exception):
+        return None
+
+
+def post_simulation(path: str, params: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    try:
+        with _client() as c:
+            r = c.post(path, params=params or {})
+            r.raise_for_status()
+            return r.json()
+    except (httpx.HTTPError, Exception):
+        return None
+
+
+def _format_age(seconds: float) -> str:
+    if seconds < 90:
+        return f"{int(seconds)}s"
+    minutes = seconds / 60
+    if minutes < 90:
+        return f"{int(minutes)}m"
+    hours = minutes / 60
+    return f"{hours:.1f}h"
+
+
+def stalest_age() -> float | None:
+    """Largest staleness across the data backing the current view, or None
+    if every active dataset is fresh."""
+    ages = [v for v in _STALENESS.values() if v]
+    return max(ages) if ages else None
 
 
 # ---------------------------------------------------------------------------
@@ -600,50 +984,218 @@ def continent_of(region: dict[str, Any]) -> str:
 
 
 # ---------------------------------------------------------------------------
-# TOP BAR
+# TOP BAR + parallel refresh orchestrator
 # ---------------------------------------------------------------------------
 
-live = fetch_live()
-load_snap = fetch_load()
-fetched_label = "—"
-if live and live.get("fetched_at"):
+import threading as _threading
+import time as _time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+try:
+    from streamlit.runtime.scriptrunner import add_script_run_ctx, get_script_run_ctx
+except ImportError:  # pragma: no cover — older Streamlit
+    add_script_run_ctx = None
+    get_script_run_ctx = None
+
+
+def _fetched_label_from(live_data: dict | None) -> str:
+    if live_data and live_data.get("fetched_at"):
+        try:
+            dt = datetime.fromisoformat(live_data["fetched_at"].replace("Z", "+00:00"))
+            return dt.astimezone(timezone.utc).strftime("%H:%M:%S UTC")
+        except ValueError:
+            pass
+    return "—"
+
+
+def _timing_summary_html() -> str:
+    """Formatted inline timings for live/load/sustain — surfaced in top bar
+    so we know exactly how slow each endpoint actually is."""
+    parts = []
+    for label, key in [("live", "live"), ("load", "load"), ("sus", "sustainability")]:
+        t = last_timing(key)
+        if t is not None:
+            parts.append(f"{label} {t:.1f}s")
+    return " · ".join(parts).upper()
+
+
+def _topbar_html(
+    live_data: dict | None,
+    refreshing: bool,
+    stale_age: float | None,
+) -> str:
+    regions_local = (live_data or {}).get("regions", []) or []
+    eu = len([r for r in regions_local if continent_of(r) == "Europe"])
+    na = len([r for r in regions_local if continent_of(r) == "North America"])
+    fetched_label_local = _fetched_label_from(live_data)
+    timings = _timing_summary_html()
+
+    if refreshing:
+        pulse_color = "var(--acc-cool)"
+        pulse_shadow = "rgba(56,189,248,0.55)"
+        badge = (
+            '<span style="color: var(--text-4); padding: 0 0.6rem;">·</span>'
+            '<span style="color: var(--acc-cool);">REFRESHING…</span>'
+        )
+    elif stale_age is not None:
+        pulse_color = "var(--acc-warn)"
+        pulse_shadow = "rgba(251,191,36,0.55)"
+        badge = (
+            f'<span style="color: var(--text-4); padding: 0 0.6rem;">·</span>'
+            f'<span style="color: var(--acc-warn);">CACHED · {_format_age(stale_age)} OLD</span>'
+        )
+    else:
+        pulse_color = "var(--acc-clean)"
+        pulse_shadow = "rgba(190,242,100,0.55)"
+        badge = ""
+
+    timings_html = (
+        f'<span style="color: var(--text-4); padding: 0 0.6rem;">·</span>'
+        f'<span style="color: var(--text-3); font-size: 0.66rem;">{timings}</span>'
+        if timings else ""
+    )
+
+    api_host = API_URL.replace("http://", "").replace("https://", "")
+    return (
+        f"<style>.gs-pulse-stale{{background:{pulse_color} !important;"
+        f"box-shadow:0 0 0 0 {pulse_shadow} !important;}}</style>"
+        f'<div class="gs-topbar">'
+        f'<div class="gs-mark">'
+        f'<span class="gs-mark-dot"></span>'
+        f'green<span class="gs-mark-shift">shift</span>'
+        f"</div>"
+        f'<div class="gs-tagline">'
+        f"<strong>Carbon-aware compute scheduler</strong> · live grid telemetry across "
+        f"{eu} EU + {na} NA zones"
+        f"</div>"
+        f'<div class="gs-status">'
+        f'<span class="gs-pulse gs-pulse-stale"></span>'
+        f"<span>API · {api_host}</span>"
+        f'<span style="color:var(--text-4);padding:0 0.6rem;">·</span>'
+        f"<span>FETCHED {fetched_label_local}</span>"
+        f"{badge}"
+        f"{timings_html}"
+        f"</div>"
+        f"</div>"
+    )
+
+
+def _safe_fetch(key: str, fn, ctx) -> Any:
+    """Worker for the parallel fetch pool. Attaches the Streamlit script
+    context so ``@st.cache_data`` calls don't trip on a missing context,
+    and honors per-key backoff so we don't keep beating on a dead API."""
+    if ctx is not None and add_script_run_ctx is not None:
+        try:
+            add_script_run_ctx(_threading.current_thread(), ctx)
+        except Exception:
+            pass
+    if _in_backoff(key):
+        return None
     try:
-        dt = datetime.fromisoformat(live["fetched_at"].replace("Z", "+00:00"))
-        fetched_label = dt.astimezone(timezone.utc).strftime("%H:%M:%S UTC")
-    except ValueError:
-        pass
+        return fn()
+    except Exception:
+        _mark_failure(key)
+        return None
 
-regions: list[dict[str, Any]] = (live or {}).get("regions", []) or []
 
-st.markdown(
-    f"""
-    <div class="gs-topbar">
-        <div class="gs-mark">
-            <span class="gs-mark-dot"></span>
-            green<span class="gs-mark-shift">shift</span>
-        </div>
-        <div class="gs-tagline">
-            <strong>Carbon-aware compute scheduler</strong> · live grid telemetry across
-            {len([r for r in regions if continent_of(r) == 'Europe'])} EU + {len([r for r in regions if continent_of(r) == 'North America'])} NA zones
-        </div>
-        <div class="gs-status">
-            <span class="gs-pulse"></span>
-            <span>API · {API_URL.replace('http://', '').replace('https://', '')}</span>
-            <span style="color: var(--text-4); padding: 0 0.6rem;">·</span>
-            <span>FETCHED {fetched_label}</span>
-        </div>
-    </div>
-    """,
+# Phase 1 — paint topbar from disk *before* hitting the network.
+disk_live_pair = disk_cache.load("live")
+disk_load_pair = disk_cache.load("load")
+initial_live = disk_live_pair[0] if disk_live_pair else None
+initial_load = disk_load_pair[0] if disk_load_pair else None
+if disk_live_pair:
+    _STALENESS["live"] = disk_live_pair[1]
+if disk_load_pair:
+    _STALENESS["load"] = disk_load_pair[1]
+
+topbar_slot = st.empty()
+progress_slot = st.empty()
+
+topbar_slot.markdown(
+    _topbar_html(initial_live, refreshing=True, stale_age=stalest_age()),
     unsafe_allow_html=True,
 )
+
+# Phase 2 — fan out live/load/sustainability in parallel, update progress
+# as each future lands. Wall time becomes max(timeouts) instead of the
+# sum, and the user sees what's currently in flight.
+ctx = get_script_run_ctx() if get_script_run_ctx else None
+fetch_specs: dict[str, Any] = {
+    "live": fetch_live,
+    "load": fetch_load,
+    "sustainability": fetch_sustainability,
+}
+
+results: dict[str, Any] = {}
+progress_container = progress_slot.container()
+bar = progress_container.progress(
+    0.0,
+    text=f"Refreshing {len(fetch_specs)} endpoints in parallel…",
+)
+
+t_refresh_start = _time.monotonic()
+with ThreadPoolExecutor(max_workers=len(fetch_specs)) as ex:
+    fut_to_key = {ex.submit(_safe_fetch, k, fn, ctx): k for k, fn in fetch_specs.items()}
+    total = len(fut_to_key)
+    completed = 0
+    for fut in as_completed(fut_to_key):
+        key = fut_to_key[fut]
+        completed += 1
+        try:
+            results[key] = fut.result()
+        except Exception:
+            results[key] = None
+        # Surface timing in the bar text so user knows what each call cost.
+        t = last_timing(key)
+        t_str = f"{t:.1f}s" if t is not None else ("skipped (backoff)" if _in_backoff(key) else "failed")
+        pending = total - completed
+        bar.progress(
+            completed / total,
+            text=(
+                f"✓ /{key} {t_str}"
+                + (f"  ·  {pending} still loading…" if pending else "  ·  done")
+            ),
+        )
+        # Update top bar as soon as /live lands — gives an early data update.
+        if key == "live" and results[key] is not None:
+            topbar_slot.markdown(
+                _topbar_html(
+                    results[key],
+                    refreshing=(pending > 0),
+                    stale_age=None,
+                ),
+                unsafe_allow_html=True,
+            )
+
+t_refresh_total = _time.monotonic() - t_refresh_start
+
+live = results.get("live") or initial_live
+load_snap = results.get("load") or initial_load
+regions: list[dict[str, Any]] = (live or {}).get("regions", []) or []
+
+# Final top bar paint with the freshest data we've got.
+topbar_slot.markdown(
+    _topbar_html(
+        live,
+        refreshing=False,
+        stale_age=stalest_age(),
+    ),
+    unsafe_allow_html=True,
+)
+
+# Briefly hold the "done" state then dismiss the progress strip.
+bar.progress(1.0, text=f"Up to date · refreshed in {t_refresh_total:.1f}s")
+_time.sleep(0.25)
+progress_slot.empty()
 
 
 # ---------------------------------------------------------------------------
 # MAIN TABS
 # ---------------------------------------------------------------------------
 
-tab_grid, tab_sustain, tab_trace, tab_waterfall, tab_budget = st.tabs(
+tab_sim, tab_grid, tab_sustain, tab_trace, tab_waterfall, tab_budget = st.tabs(
     [
+        "▶ SIMULATION",
         "◐ GRID  STATUS",
         "◉ SUSTAINABILITY",
         "▣ DECISION  TRACE",
@@ -654,6 +1206,502 @@ tab_grid, tab_sustain, tab_trace, tab_waterfall, tab_budget = st.tabs(
 
 
 # ===========================================================================
+# TAB 0: SIMULATION — side-by-side baseline LB vs GreenShift, live
+# ===========================================================================
+
+
+@st.fragment(run_every=8.0)
+def _simulation_panel() -> None:
+    """The whole SIMULATION tab body, scoped as a fragment.
+
+    ``@st.fragment`` keeps the 8-second auto-refresh contained — without it,
+    a global ``time.sleep + st.rerun`` re-ran the entire script every 8s
+    and broke navigation to the other tabs.
+    """
+    sim_state = fetch_simulation_state()
+    sim_pairs = fetch_simulation_pairs(hours=6, limit=200)
+
+    # ---- Status / control row ------------------------------------------
+    is_running = bool((sim_state or {}).get("running"))
+    pairs_completed = (sim_state or {}).get("pairs_completed", 0)
+    interval_s = (sim_state or {}).get("interval_s", 10.0)
+    last_err = (sim_state or {}).get("last_error", "")
+
+    pulse_color = "var(--acc-clean)" if is_running else "var(--text-4)"
+    pulse_label = "LIVE" if is_running else "STOPPED"
+    rate_label = f"~{60/interval_s:.1f} jobs/min" if interval_s else "—"
+
+    st.markdown(
+        textwrap.dedent(f"""
+        <div class="gs-section" style="margin-top: 0;">
+            <div>
+                <div class="gs-eyebrow">Live counterfactual · baseline LB vs GreenShift</div>
+                <h2>Side-by-side <em>carbon savings</em></h2>
+            </div>
+            <div class="gs-status">
+                <span class="gs-pulse" style="background:{pulse_color};box-shadow:0 0 12px {pulse_color};"></span>
+                <span>SIMULATOR · {pulse_label}</span>
+                <span style="color: var(--text-4); padding: 0 0.6rem;">·</span>
+                <span>{rate_label}</span>
+                <span style="color: var(--text-4); padding: 0 0.6rem;">·</span>
+                <span>{pairs_completed} PAIRS</span>
+            </div>
+        </div>
+        """).strip(),
+        unsafe_allow_html=True,
+    )
+
+    if last_err:
+        st.warning(f"Simulator last error: {last_err}")
+
+    ctl_a, ctl_b, ctl_c, ctl_d = st.columns([1, 1, 1, 3])
+    with ctl_a:
+        if st.button(
+            "Stop simulator" if is_running else "Start simulator",
+            type="primary",
+            use_container_width=True,
+        ):
+            post_simulation("/simulation/stop" if is_running else "/simulation/start")
+            st.cache_data.clear()
+            st.rerun(scope="fragment")
+    with ctl_b:
+        new_interval = st.number_input(
+            "Interval (s)",
+            min_value=2.0,
+            max_value=120.0,
+            value=float(interval_s or 10.0),
+            step=1.0,
+            label_visibility="collapsed",
+        )
+    with ctl_c:
+        if st.button("Apply rate", use_container_width=True):
+            post_simulation("/simulation/start", params={"interval_s": new_interval})
+            st.rerun(scope="fragment")
+    with ctl_d:
+        st.caption("auto-refresh · 8s · fragment-scoped")
+
+    # ---- KPI strip -----------------------------------------------------
+    summary = (sim_pairs or {}).get("summary", {}) or {}
+    pairs_count = summary.get("pairs_count", 0)
+    baseline_total = summary.get("baseline_total_g", 0.0)
+    greenshift_total = summary.get("greenshift_total_g", 0.0)
+    saved_total = summary.get("saved_total_g", 0.0)
+    saved_pct = summary.get("saved_pct", 0.0)
+
+    # Comparable everyday units. Average household electric draw ~ 0.4 kg
+    # CO2/h grid average -> 1 g CO2 ~ 9 seconds of household electricity.
+    # km driven (avg ICE car ~ 170 g/km).
+    saved_km = saved_total / 170.0 if saved_total else 0.0
+
+    st.markdown(
+        textwrap.dedent(f"""
+        <div class="gs-kpis" style="margin-top: 1rem;">
+            <div class="gs-kpi is-warn">
+                <div class="gs-kpi-label">Baseline LB · cumulative</div>
+                <div class="gs-kpi-value">{baseline_total:,.0f}<span class="gs-kpi-unit">g CO₂</span></div>
+                <div class="gs-kpi-sub">source-pin scheduler · no carbon weight</div>
+            </div>
+            <div class="gs-kpi is-clean">
+                <div class="gs-kpi-label">GreenShift · cumulative</div>
+                <div class="gs-kpi-value">{greenshift_total:,.0f}<span class="gs-kpi-unit">g CO₂</span></div>
+                <div class="gs-kpi-sub">honest accounting + curtailment</div>
+            </div>
+            <div class="gs-kpi is-clean">
+                <div class="gs-kpi-label">Saved by routing</div>
+                <div class="gs-kpi-value">{saved_total:,.0f}<span class="gs-kpi-unit">g · {saved_pct:.1f}%</span></div>
+                <div class="gs-kpi-sub">≈ {saved_km:,.1f} km of ICE driving avoided</div>
+            </div>
+            <div class="gs-kpi is-cool">
+                <div class="gs-kpi-label">Paired jobs run</div>
+                <div class="gs-kpi-value">{pairs_count}<span class="gs-kpi-unit">decisions × 2</span></div>
+                <div class="gs-kpi-sub">curtailment hits · {summary.get('curtailment_hits', 0)} · neg-price · {summary.get('negative_price_hits', 0)}</div>
+            </div>
+        </div>
+        """).strip(),
+        unsafe_allow_html=True,
+    )
+
+    # ---- Twin-line cumulative chart ------------------------------------
+    timeline = (sim_pairs or {}).get("timeline", []) or []
+    if timeline:
+        df_t = pd.DataFrame(timeline)
+        fig_sim = go.Figure()
+        fig_sim.add_trace(go.Scatter(
+            x=df_t["n"], y=df_t["baseline_cum_g"],
+            name="Baseline LB",
+            mode="lines",
+            line={"color": "#fbbf24", "width": 3},
+            fill="tozeroy",
+            fillcolor="rgba(251,191,36,0.10)",
+            hovertemplate="job #%{x}<br>%{y:,.0f} g<extra>baseline</extra>",
+        ))
+        fig_sim.add_trace(go.Scatter(
+            x=df_t["n"], y=df_t["greenshift_cum_g"],
+            name="GreenShift",
+            mode="lines",
+            line={"color": "#84cc16", "width": 3},
+            fill="tozeroy",
+            fillcolor="rgba(132,204,22,0.18)",
+            hovertemplate="job #%{x}<br>%{y:,.0f} g<extra>greenshift</extra>",
+        ))
+        fig_sim.update_layout(
+            paper_bgcolor="rgba(0,0,0,0)",
+            plot_bgcolor="rgba(0,0,0,0)",
+            font={"family": "JetBrains Mono, monospace", "color": "#475569"},
+            title={
+                "text": "Cumulative gCO₂ — diverging timelines",
+                "font": {"family": "Bricolage Grotesque, sans-serif", "size": 18, "color": "#0f172a"},
+            },
+            xaxis={"gridcolor": "#e2e8f0", "linecolor": "#cbd5e1", "title": "paired jobs"},
+            yaxis={"gridcolor": "#e2e8f0", "linecolor": "#cbd5e1", "title": "gCO₂"},
+            legend={"bgcolor": "rgba(255,255,255,0.92)", "bordercolor": "#cbd5e1", "borderwidth": 1},
+            margin={"t": 60, "b": 50, "l": 60, "r": 30},
+            height=380,
+        )
+        st.plotly_chart(fig_sim, use_container_width=True)
+    else:
+        st.info(
+            "No paired decisions yet. Once the simulator has run a few jobs the "
+            "twin-line chart will populate here."
+        )
+
+    # ---- Paired decision stream ----------------------------------------
+    pairs_list = (sim_pairs or {}).get("pairs", []) or []
+    if pairs_list:
+        st.markdown(
+            textwrap.dedent("""
+            <div class="gs-section">
+                <div>
+                    <div class="gs-eyebrow">Most recent · paired decisions</div>
+                    <h2>Where each scheduler <em>placed the job</em></h2>
+                </div>
+                <div class="gs-eyebrow">baseline → greenshift · gCO₂ saved</div>
+            </div>
+            """).strip(),
+            unsafe_allow_html=True,
+        )
+        rows_html: list[str] = []
+        for p in pairs_list[:14]:
+            saved = p.get("saved_g", 0.0)
+            saved_class = (
+                "clean" if saved > 50 else
+                "warn" if saved < -1 else
+                ""
+            )
+            curt_flag = (
+                '<span class="gs-flag low" style="margin-left: 0.4rem;">CURTAIL</span>'
+                if p.get("curtailment") else ""
+            )
+            neg_flag = (
+                '<span class="gs-flag neg" style="margin-left: 0.4rem;">NEG  PRICE</span>'
+                if p.get("negative_price") else ""
+            )
+            row_style = (
+                "border-bottom:1px solid var(--line-soft);padding:0.55rem 0;"
+                "display:grid;grid-template-columns:1.6fr 1fr 1fr 1fr auto;"
+                "gap:0.8rem;align-items:center;"
+            )
+            kpi_label = (
+                "font-family:var(--mono);font-size:0.62rem;"
+                "letter-spacing:0.18em;color:var(--text-3);"
+            )
+            kpi_value = (
+                "font-family:var(--display);font-size:1.05rem;font-weight:700;"
+            )
+            kpi_sub = (
+                "font-family:var(--mono);font-size:0.7rem;color:var(--text-2);"
+            )
+            rows_html.append(
+                f'<div class="gs-row" style="{row_style}">'
+                f'<div>'
+                f'<div style="font-family:var(--mono);font-size:0.66rem;letter-spacing:0.14em;color:var(--text-3);">JOB</div>'
+                f'<div style="font-family:var(--mono);font-size:0.78rem;color:var(--text-2);">{p.get("base_id", "")}</div>'
+                f'</div>'
+                f'<div>'
+                f'<div style="{kpi_label}">BASELINE</div>'
+                f'<div style="{kpi_value}color:var(--acc-warn);">{p.get("baseline_region") or "—"}</div>'
+                f'<div style="{kpi_sub}">{p.get("baseline_g", 0):,.0f} g</div>'
+                f'</div>'
+                f'<div>'
+                f'<div style="{kpi_label}">GREENSHIFT</div>'
+                f'<div style="{kpi_value}color:var(--acc-clean);">{p.get("greenshift_region") or "—"}</div>'
+                f'<div style="{kpi_sub}">{p.get("greenshift_g", 0):,.0f} g</div>'
+                f'</div>'
+                f'<div>'
+                f'<div style="{kpi_label}">SAVED</div>'
+                f'<div class="gs-v {saved_class}" style="font-family:var(--display);font-size:1.25rem;font-weight:800;">{saved:+,.0f} g</div>'
+                f'</div>'
+                f'<div>{curt_flag}{neg_flag}</div>'
+                f'</div>'
+            )
+        st.markdown(
+            f'<div style="margin-top: 0.8rem;">{"".join(rows_html)}</div>',
+            unsafe_allow_html=True,
+        )
+
+    # ---- Pipeline overhead — what GreenShift itself burns to decide -----
+    baseline_overhead_total = summary.get("baseline_overhead_total_g", 0.0)
+    greenshift_overhead_total = summary.get("greenshift_overhead_total_g", 0.0)
+    net_saved_total = summary.get("net_saved_total_g", 0.0)
+    savings_ratio = summary.get("savings_to_overhead_ratio", 0.0)
+
+    st.markdown(
+        textwrap.dedent("""
+        <div class="gs-section">
+            <div>
+                <div class="gs-eyebrow">Honest accounting · the cost of deciding</div>
+                <h2>Pipeline overhead vs delivered savings</h2>
+            </div>
+            <div class="gs-eyebrow">overhead constants · sourced</div>
+        </div>
+        """).strip(),
+        unsafe_allow_html=True,
+    )
+
+    st.markdown(
+        textwrap.dedent(f"""
+        <div class="gs-kpis" style="margin-top: 0.5rem;">
+            <div class="gs-kpi is-clean">
+                <div class="gs-kpi-label">Net saved (after overhead)</div>
+                <div class="gs-kpi-value">{net_saved_total:,.0f}<span class="gs-kpi-unit">g CO₂</span></div>
+                <div class="gs-kpi-sub">savings minus GreenShift's pipeline cost</div>
+            </div>
+            <div class="gs-kpi is-cool">
+                <div class="gs-kpi-label">Savings : overhead ratio</div>
+                <div class="gs-kpi-value">{savings_ratio:,.0f}<span class="gs-kpi-unit">× larger</span></div>
+                <div class="gs-kpi-sub">grams saved per gram spent deciding</div>
+            </div>
+            <div class="gs-kpi is-warn">
+                <div class="gs-kpi-label">GreenShift overhead · total</div>
+                <div class="gs-kpi-value">{greenshift_overhead_total:,.2f}<span class="gs-kpi-unit">g CO₂</span></div>
+                <div class="gs-kpi-sub">~36 adapters + LLM call + scoring per job</div>
+            </div>
+            <div class="gs-kpi">
+                <div class="gs-kpi-label">Baseline LB overhead · total</div>
+                <div class="gs-kpi-value">{baseline_overhead_total:,.4f}<span class="gs-kpi-unit">g CO₂</span></div>
+                <div class="gs-kpi-sub">constant-time region pin · negligible</div>
+            </div>
+        </div>
+        """).strip(),
+        unsafe_allow_html=True,
+    )
+
+    if pairs_count and baseline_total > 0:
+        contrast_fig = go.Figure()
+        contrast_fig.add_trace(go.Bar(
+            x=["Baseline emissions"],
+            y=[baseline_total],
+            marker_color="#fbbf24",
+            text=[f"{baseline_total:,.0f} g"],
+            textposition="outside",
+        ))
+        contrast_fig.add_trace(go.Bar(
+            x=["GreenShift emissions"],
+            y=[greenshift_total],
+            marker_color="#84cc16",
+            text=[f"{greenshift_total:,.0f} g"],
+            textposition="outside",
+        ))
+        contrast_fig.add_trace(go.Bar(
+            x=["GreenShift overhead"],
+            y=[max(greenshift_overhead_total, 1e-3)],
+            marker_color="#a78bfa",
+            text=[f"{greenshift_overhead_total:,.2f} g"],
+            textposition="outside",
+        ))
+        contrast_fig.update_layout(
+            paper_bgcolor="rgba(0,0,0,0)",
+            plot_bgcolor="rgba(0,0,0,0)",
+            font={"family": "JetBrains Mono, monospace", "color": "#475569"},
+            title={
+                "text": "Cumulative gCO₂ — emissions vs the cost of deciding (log scale)",
+                "font": {"family": "Bricolage Grotesque, sans-serif", "size": 16, "color": "#0f172a"},
+            },
+            xaxis={"gridcolor": "#e2e8f0", "linecolor": "#cbd5e1"},
+            yaxis={
+                "gridcolor": "#e2e8f0", "linecolor": "#cbd5e1",
+                "title": "gCO₂", "type": "log",
+            },
+            margin={"t": 60, "b": 40, "l": 60, "r": 30},
+            height=320,
+            showlegend=False,
+        )
+        st.plotly_chart(contrast_fig, use_container_width=True)
+
+    latest = pairs_list[0] if pairs_list else None
+    if latest and (latest.get("greenshift_pipeline") or latest.get("baseline_pipeline")):
+        st.markdown(
+            textwrap.dedent(f"""
+<div style="font-family:var(--mono);font-size:0.66rem;letter-spacing:0.18em;text-transform:uppercase;color:var(--text-3);margin:0.6rem 0 0.4rem 0;">latest pair · job <b style="color:var(--text-2);">{latest['base_id']}</b> · the actual steps the system ran</div>
+            """).strip(),
+            unsafe_allow_html=True,
+        )
+        col_b, col_g = st.columns(2)
+
+        def _pipeline_card(pipeline: dict, color: str, header: str, sub: str) -> str:
+            stages = pipeline.get("stages", []) or []
+            total_ms = pipeline.get("total_duration_ms", 0.0)
+            total_g = pipeline.get("total_co2_g", 0.0)
+            total_wh = pipeline.get("total_energy_wh", 0.0)
+            host_int = pipeline.get("host_intensity_g_per_kwh", 0.0)
+
+            stage_row_style = (
+                "display:grid;grid-template-columns:22px 1fr auto auto;"
+                "gap:0.6rem;padding:0.45rem 0;"
+                "border-bottom:1px dashed var(--line-soft);align-items:baseline;"
+            )
+            num_style = "color:var(--text-4);font-family:var(--mono);font-size:0.7rem;"
+            label_style = "font-family:var(--display);font-size:0.92rem;color:var(--text-1);font-weight:500;"
+            detail_style = "font-family:var(--mono);font-size:0.66rem;color:var(--text-3);margin-top:0.1rem;"
+            ms_style = "font-family:var(--mono);font-size:0.74rem;color:var(--text-2);font-feature-settings:'tnum';"
+            g_style = f"font-family:var(--mono);font-size:0.74rem;color:{color};font-feature-settings:'tnum';"
+
+            rows = "".join(
+                f'<div style="{stage_row_style}">'
+                f'<div style="{num_style}">{i+1:02d}</div>'
+                f'<div>'
+                f'<div style="{label_style}">{s.get("label", "?")}</div>'
+                f'<div style="{detail_style}">{s.get("detail", "")}</div>'
+                f'</div>'
+                f'<div style="{ms_style}">{s.get("duration_ms", 0):.1f} ms</div>'
+                f'<div style="{g_style}">{s.get("co2_g", 0):.4f} g</div>'
+                f'</div>'
+                for i, s in enumerate(stages)
+            )
+
+            card_style = (
+                "background:linear-gradient(180deg,var(--bg-1) 0%,var(--bg-2) 100%);"
+                f"border:1px solid var(--line);border-left:3px solid {color};"
+                "border-radius:6px;padding:0.95rem 1.1rem;"
+            )
+            head_style = (
+                "display:flex;justify-content:space-between;"
+                "align-items:baseline;margin-bottom:0.7rem;"
+            )
+            eyebrow_style = (
+                "font-family:var(--mono);font-size:0.62rem;"
+                "letter-spacing:0.22em;text-transform:uppercase;color:var(--text-3);"
+            )
+            sub_style = (
+                "font-family:var(--display);font-weight:700;"
+                "font-size:1.15rem;color:var(--text-1);letter-spacing:-0.02em;"
+            )
+            total_label = (
+                "font-family:var(--mono);font-size:0.62rem;"
+                "letter-spacing:0.18em;color:var(--text-3);"
+            )
+            total_value = (
+                f"font-family:var(--display);font-weight:700;font-size:1.05rem;color:{color};"
+            )
+            total_sub = "font-family:var(--mono);font-size:0.66rem;color:var(--text-3);"
+            host_style = (
+                "font-family:var(--mono);font-size:0.58rem;letter-spacing:0.16em;"
+                "text-transform:uppercase;color:var(--text-4);margin-top:0.7rem;"
+            )
+
+            return (
+                f'<div style="{card_style}">'
+                f'<div style="{head_style}">'
+                f'<div>'
+                f'<div style="{eyebrow_style}">{header}</div>'
+                f'<div style="{sub_style}">{sub}</div>'
+                f'</div>'
+                f'<div style="text-align:right;">'
+                f'<div style="{total_label}">TOTAL</div>'
+                f'<div style="{total_value}">{total_g:.4f} g</div>'
+                f'<div style="{total_sub}">{total_wh*1000:.2f} mWh · {total_ms:.1f} ms</div>'
+                f'</div>'
+                f'</div>'
+                f'{rows}'
+                f'<div style="{host_style}">host grid · {host_int:.0f} gCO₂/kWh</div>'
+                f'</div>'
+            )
+
+        with col_b:
+            if latest.get("baseline_pipeline"):
+                st.markdown(
+                    _pipeline_card(
+                        latest["baseline_pipeline"],
+                        "var(--acc-warn)",
+                        "Baseline LB pipeline",
+                        f"{latest['baseline_region']} · {latest['baseline_g']:,.0f} g emitted",
+                    ),
+                    unsafe_allow_html=True,
+                )
+        with col_g:
+            if latest.get("greenshift_pipeline"):
+                st.markdown(
+                    _pipeline_card(
+                        latest["greenshift_pipeline"],
+                        "var(--acc-clean)",
+                        "GreenShift pipeline",
+                        f"{latest['greenshift_region']} · {latest['greenshift_g']:,.0f} g emitted",
+                    ),
+                    unsafe_allow_html=True,
+                )
+
+        method_box = (
+            "font-family:var(--mono);font-size:0.7rem;color:var(--text-3);"
+            "margin:0.7rem 0 1.2rem 0;padding:0.6rem 0.9rem;"
+            "border:1px solid var(--line);border-radius:4px;background:var(--bg-1);"
+        )
+        method_label = (
+            "color:var(--text-4);letter-spacing:0.18em;"
+            "text-transform:uppercase;font-size:0.6rem;"
+        )
+        st.markdown(
+            f'<div style="{method_box}">'
+            f'<span style="{method_label}">methodology · </span>'
+            "LLM ≈ 0.3 Wh/call · HTTP request ≈ 1 mWh · "
+            "optimizer ≈ 5 µWh/slot · DB write ≈ 4 µWh · "
+            "host grid intensity from the picked region (or 400 g/kWh fallback). "
+            'See <code style="color:var(--text-2);">api/overhead.py</code> for sources.'
+            "</div>",
+            unsafe_allow_html=True,
+        )
+
+    # ---- AI insights panel ---------------------------------------------
+    st.markdown(
+        textwrap.dedent("""
+        <div class="gs-section">
+            <div>
+                <div class="gs-eyebrow">Insights agent · narrated by the LLM</div>
+                <h2>What the system is doing differently</h2>
+            </div>
+            <div class="gs-eyebrow">refreshed every 45s</div>
+        </div>
+        """).strip(),
+        unsafe_allow_html=True,
+    )
+    insights_data = fetch_simulation_insights(hours=6) if pairs_count else None
+    if insights_data and insights_data.get("narration"):
+        narration = insights_data["narration"]
+        provider = narration.get("provider", "")
+        headline = narration.get("headline", "")
+        bullets = narration.get("bullets", []) or []
+        bullets_html = "".join(
+            f'<li style="font-family: var(--display); font-size: 0.92rem; '
+            f'color: var(--text-2); line-height: 1.55; padding: 0.35rem 0;">{b}</li>'
+            for b in bullets
+        )
+        st.markdown(
+            textwrap.dedent(f"""
+<div style="background:linear-gradient(180deg,var(--bg-1) 0%,var(--bg-2) 100%);border:1px solid var(--line);border-left:3px solid var(--acc-clean);border-radius:6px;padding:1.1rem 1.4rem;"><div style="font-family:var(--display);font-size:1.15rem;font-weight:700;line-height:1.45;color:var(--text-1);letter-spacing:-0.015em;margin-bottom:0.7rem;">{headline}</div><ul style="margin:0;padding-left:1.1rem;">{bullets_html}</ul><div style="margin-top:0.9rem;font-family:var(--mono);font-size:0.6rem;letter-spacing:0.18em;text-transform:uppercase;color:var(--text-4);">narrated by · {provider or 'template'}</div></div>
+            """).strip(),
+            unsafe_allow_html=True,
+        )
+    else:
+        st.info(
+            "Insights agent has nothing to say yet — let the simulator complete a few "
+            "paired runs first."
+        )
+
+
+# ===========================================================================
+with tab_sim:
+    _simulation_panel()
+
+
 # TAB 1: GRID STATUS — map + KPI strip + region grid
 # ===========================================================================
 
@@ -674,7 +1722,7 @@ with tab_grid:
         fleet_util = (load_snap or {}).get("fleet_utilization", 0.0)
 
         st.markdown(
-            f"""
+            textwrap.dedent(f"""
             <div class="gs-kpis">
                 <div class="gs-kpi is-clean">
                     <div class="gs-kpi-label">Cleanest zone now</div>
@@ -697,17 +1745,17 @@ with tab_grid:
                     <div class="gs-kpi-sub">{dirtiest['display_name']} · fleet util {fleet_util*100:.0f}%</div>
                 </div>
             </div>
-            """,
+            """).strip(),
             unsafe_allow_html=True,
         )
 
         # ---- Map section -------------------------------------------------
         st.markdown(
-            """
+            textwrap.dedent("""
             <div class="gs-section">
                 <div>
                     <div class="gs-eyebrow">Layer 01 · live energy map</div>
-                    <h2>Transcontinental grid intensity</h2>
+                    <h2>Transcontinental <em>grid intensity</em></h2>
                 </div>
                 <div class="gs-legend">
                     <span>0</span>
@@ -715,7 +1763,7 @@ with tab_grid:
                     <span>800+ gCO₂/kWh</span>
                 </div>
             </div>
-            """,
+            """).strip(),
             unsafe_allow_html=True,
         )
 
@@ -727,13 +1775,20 @@ with tab_grid:
         )
         view_cfg = VIEW_PRESETS[view_label]
 
+        # Blobs are uniform — we encode intensity in COLOR (the ramp), not
+        # size. Earlier versions scaled radius by intensity, which made
+        # the map read as "the dirty zones are also the biggest" — a
+        # second visual variable competing for the same channel. Now the
+        # only dimension is hue. Pulse layer remains scaled up to
+        # signal negative-price opportunities.
+        BLOB_RADIUS_M = 90_000  # uniform footprint in meters
         map_rows = []
         for r in regions:
-            color = list(intensity_color(r["intensity_g_per_kwh"])) + [220]
+            color = list(intensity_color(r["intensity_g_per_kwh"])) + [230]
             map_rows.append({
                 **r,
                 "color": color,
-                "radius": max(60_000, 60_000 + r["intensity_g_per_kwh"] * 200),
+                "radius": BLOB_RADIUS_M,
                 "label": f"{r['region']}  {r['intensity_g_per_kwh']:.0f}",
                 "headline": (
                     f"{r['display_name']} ({r['region']})\\n"
@@ -750,18 +1805,18 @@ with tab_grid:
             get_position="[lng, lat]",
             get_fill_color="color",
             get_radius="radius",
-            radius_min_pixels=8,
-            radius_max_pixels=46,
+            radius_min_pixels=14,
+            radius_max_pixels=20,
             stroked=True,
-            get_line_color=[255, 255, 255, 110],
-            line_width_min_pixels=1,
+            get_line_color=[255, 255, 255, 240],
+            line_width_min_pixels=2,
             pickable=True,
-            opacity=0.85,
+            opacity=0.95,
         )
 
         # Pulse layer fires on negative-price zones — those are the ones
         # the optimizer actively prefers, and we want them screaming on
-        # the map. Static scatter renders at 1.6× radius behind it.
+        # the map. Halo renders at ~2× radius behind the static scatter.
         pulse_df = map_df[map_df["is_negative_price"] == True]  # noqa: E712
         layers = [scatter]
         if not pulse_df.empty:
@@ -769,15 +1824,15 @@ with tab_grid:
                 "ScatterplotLayer",
                 data=pulse_df,
                 get_position="[lng, lat]",
-                get_fill_color=[56, 189, 248, 80],
-                get_radius="radius * 2.2",
-                radius_min_pixels=18,
-                radius_max_pixels=80,
+                get_fill_color=[56, 189, 248, 70],
+                get_radius=BLOB_RADIUS_M * 2.2,
+                radius_min_pixels=28,
+                radius_max_pixels=44,
                 stroked=True,
-                get_line_color=[56, 189, 248, 220],
+                get_line_color=[56, 189, 248, 200],
                 line_width_min_pixels=2,
                 pickable=False,
-                opacity=0.5,
+                opacity=0.55,
             )
             layers.insert(0, pulse)
 
@@ -786,15 +1841,15 @@ with tab_grid:
             data=map_df,
             get_position="[lng, lat]",
             get_text="label",
-            get_size=12,
-            get_color=[245, 247, 250, 230],
+            get_size=11,
+            get_color=[15, 23, 42, 235],
             get_alignment_baseline="'top'",
             get_text_anchor="'start'",
-            get_pixel_offset=[14, -4],
+            get_pixel_offset=[16, -4],
             font_family="JetBrains Mono",
             font_weight=600,
             background=True,
-            get_background_color=[10, 13, 18, 200],
+            get_background_color=[255, 255, 255, 240],
             background_padding=[6, 3, 6, 3],
         )
         layers.append(labels)
@@ -806,9 +1861,15 @@ with tab_grid:
             pitch=0,
             bearing=0,
         )
+        # ``map_style=None`` tells Streamlit to derive the basemap from
+        # its own theme (configured to light in .streamlit/config.toml),
+        # which serves Carto Positron tiles. Passing an explicit style
+        # URL here is overridden by Streamlit, so we let the theme drive
+        # it instead.
         st.pydeck_chart(
             pdk.Deck(
-                map_style="dark",
+                map_provider="carto",
+                map_style=None,
                 layers=layers,
                 initial_view_state=view_state,
                 tooltip={
@@ -816,9 +1877,9 @@ with tab_grid:
                         "<div style='font-family: JetBrains Mono, monospace; "
                         "font-size: 11px; padding: 6px 8px; line-height: 1.5;'>"
                         "<div style='font-size: 13px; font-weight: 700; "
-                        "color: #f3f6fa; margin-bottom: 4px;'>{display_name}</div>"
-                        "<div style='color: #94a0b1;'>"
-                        "<b style='color:#bef264'>{intensity_g_per_kwh}</b> gCO₂/kWh "
+                        "color: #0f172a; margin-bottom: 4px;'>{display_name}</div>"
+                        "<div style='color: #475569;'>"
+                        "<b style='color:#16a34a'>{intensity_g_per_kwh}</b> gCO₂/kWh "
                         "· src <b>{intensity_source}</b><br/>"
                         "renewables <b>{renewable_share_pct}</b>% "
                         "· fossil <b>{fossil_pct}</b>%<br/>"
@@ -826,9 +1887,11 @@ with tab_grid:
                         "</div></div>"
                     ),
                     "style": {
-                        "backgroundColor": "#0d1014",
-                        "border": "1px solid #1f2632",
-                        "color": "#f3f6fa",
+                        "backgroundColor": "#ffffff",
+                        "border": "1px solid #cbd5e1",
+                        "color": "#0f172a",
+                        "boxShadow": "0 8px 24px rgba(15,23,42,0.08)",
+                        "borderRadius": "6px",
                     },
                 },
             ),
@@ -837,15 +1900,15 @@ with tab_grid:
 
         # ---- Region grid -------------------------------------------------
         st.markdown(
-            """
+            textwrap.dedent("""
             <div class="gs-section">
                 <div>
                     <div class="gs-eyebrow">Layer 02 · per-zone telemetry</div>
-                    <h2>Live region readouts</h2>
+                    <h2>Live <em>region readouts</em></h2>
                 </div>
                 <div class="gs-eyebrow">all fields · LiveRegionState</div>
             </div>
-            """,
+            """).strip(),
             unsafe_allow_html=True,
         )
 
@@ -944,30 +2007,32 @@ with tab_grid:
 
             stale_class = " is-stale" if r.get("stale") else ""
             continent = continent_of(r)
+            # NOTE: Streamlit's markdown parser treats lines indented by
+            # 4+ spaces as code blocks even with unsafe_allow_html=True,
+            # which previously leaked raw HTML into the output. Keep this
+            # template flush-left and on a single logical line.
             cards_html.append(
-                f'''
-                <div class="gs-card{stale_class}" style="--ramp-color: {css_color};">
-                    <div class="gs-card-head">
-                        <div>
-                            <div class="gs-card-code">{r['region']}  ·  {continent.upper()}</div>
-                            <div class="gs-card-name">{r['display_name']}</div>
-                        </div>
-                        <div class="gs-card-flag">{r.get('lat', 0):.1f}°, {r.get('lng', 0):.1f}°</div>
-                    </div>
-                    <div class="gs-headline">
-                        <span class="gs-headline-num">{intensity:.0f}</span>
-                        <span class="gs-headline-unit">gCO₂/kWh</span>
-                    </div>
-                    <div class="gs-source">
-                        <span class="gs-tag {src_class}">{src.upper() or "PENDING"}</span>
-                        &nbsp;as of {fmt_iso(r.get("as_of"))}
-                    </div>
-                    <div class="gs-meter"><span style="width: {renewable_pct:.0f}%"></span></div>
-                    <div class="gs-rows">{rows_html}</div>
-                    {narrative_html}
-                    <div class="gs-flags">{"".join(flags_html)}</div>
-                </div>
-                '''
+                f'<div class="gs-card{stale_class}" style="--ramp-color: {css_color};">'
+                f'<div class="gs-card-head">'
+                f'<div>'
+                f'<div class="gs-card-code">{r["region"]}  ·  {continent.upper()}</div>'
+                f'<div class="gs-card-name">{r["display_name"]}</div>'
+                f'</div>'
+                f'<div class="gs-card-flag">{r.get("lat", 0):.1f}°, {r.get("lng", 0):.1f}°</div>'
+                f'</div>'
+                f'<div class="gs-headline">'
+                f'<span class="gs-headline-num">{intensity:.0f}</span>'
+                f'<span class="gs-headline-unit">gCO₂/kWh</span>'
+                f'</div>'
+                f'<div class="gs-source">'
+                f'<span class="gs-tag {src_class}">{src.upper() or "PENDING"}</span>'
+                f'&nbsp;as of {fmt_iso(r.get("as_of"))}'
+                f'</div>'
+                f'<div class="gs-meter"><span style="width: {renewable_pct:.0f}%"></span></div>'
+                f'<div class="gs-rows">{rows_html}</div>'
+                f'{narrative_html}'
+                f'<div class="gs-flags">{"".join(flags_html)}</div>'
+                f'</div>'
             )
 
         st.markdown(
@@ -979,7 +2044,7 @@ with tab_grid:
         de = next((r for r in regions if r["region"] == "DE"), None)
         if de and de.get("subregion_intensity"):
             st.markdown(
-                """
+                textwrap.dedent("""
                 <div class="gs-section">
                     <div>
                         <div class="gs-eyebrow">Layer 03 · DE control zones</div>
@@ -987,7 +2052,7 @@ with tab_grid:
                     </div>
                     <div class="gs-eyebrow">Bundesnetzagentur · 4 zones</div>
                 </div>
-                """,
+                """).strip(),
                 unsafe_allow_html=True,
             )
             sub_cols = st.columns(len(de["subregion_intensity"]))
@@ -1065,7 +2130,7 @@ with tab_sustain:
         cndcp_count = sum(1 for r in s_regions if r.get("cndcp_signatory"))
 
         st.markdown(
-            f"""
+            textwrap.dedent(f"""
             <div class="gs-kpis">
                 <div class="gs-kpi is-cool">
                     <div class="gs-kpi-label">Water stress · fleet avg</div>
@@ -1088,13 +2153,13 @@ with tab_sustain:
                     <div class="gs-kpi-sub">e-waste recycling avg · {avg_recycle:.0f}%</div>
                 </div>
             </div>
-            """,
+            """).strip(),
             unsafe_allow_html=True,
         )
 
         # ---- Region cards -----------------------------------------------
         st.markdown(
-            """
+            textwrap.dedent("""
             <div class="gs-section">
                 <div>
                     <div class="gs-eyebrow">Layer 04 · per-zone sustainability projection</div>
@@ -1102,7 +2167,7 @@ with tab_sustain:
                 </div>
                 <div class="gs-eyebrow">~40 sources · CC-BY / public domain</div>
             </div>
-            """,
+            """).strip(),
             unsafe_allow_html=True,
         )
 
@@ -1239,34 +2304,31 @@ with tab_sustain:
                     + "</div>"
                 )
 
+            ws_score_str = f"{(ws_score if ws_score is not None else 0):.1f}"
+            ws_tag_class = "fb" if not ws_label else "live"
+            ws_tag_label = (ws_label or "PENDING").upper()
             cards_s.append(
-                f'''
-                <div class="gs-card" style="--ramp-color: {top_color};">
-                    <div class="gs-card-head">
-                        <div>
-                            <div class="gs-card-code">{r['region']}  ·  SUSTAINABILITY</div>
-                            <div class="gs-card-name">{r['display_name']}</div>
-                        </div>
-                        <div class="gs-card-flag">{(r.get('lat') or 0):.1f}°, {(r.get('lng') or 0):.1f}°</div>
-                    </div>
-                    <div class="gs-headline">
-                        <span class="gs-headline-num" style="color: {ws_color};">
-                            {(ws_score if ws_score is not None else 0):.1f}
-                        </span>
-                        <span class="gs-headline-unit">water · {ws_label or 'unknown'}</span>
-                    </div>
-                    <div class="gs-source">
-                        <span class="gs-tag {'fb' if not ws_label else 'live'}">
-                            {(ws_label or 'PENDING').upper()}
-                        </span>
-                        &nbsp;as of {fmt_iso(r.get("as_of"))}
-                    </div>
-                    <div class="gs-rows">{rows_html_s}</div>
-                    {tags_block}
-                    <div class="gs-flags">{"".join(badges_html)}</div>
-                    {attrib_html}
-                </div>
-                '''
+                f'<div class="gs-card" style="--ramp-color: {top_color};">'
+                f'<div class="gs-card-head">'
+                f'<div>'
+                f'<div class="gs-card-code">{r["region"]}  ·  SUSTAINABILITY</div>'
+                f'<div class="gs-card-name">{r["display_name"]}</div>'
+                f'</div>'
+                f'<div class="gs-card-flag">{(r.get("lat") or 0):.1f}°, {(r.get("lng") or 0):.1f}°</div>'
+                f'</div>'
+                f'<div class="gs-headline">'
+                f'<span class="gs-headline-num" style="color: {ws_color};">{ws_score_str}</span>'
+                f'<span class="gs-headline-unit">water · {ws_label or "unknown"}</span>'
+                f'</div>'
+                f'<div class="gs-source">'
+                f'<span class="gs-tag {ws_tag_class}">{ws_tag_label}</span>'
+                f'&nbsp;as of {fmt_iso(r.get("as_of"))}'
+                f'</div>'
+                f'<div class="gs-rows">{rows_html_s}</div>'
+                f'{tags_block}'
+                f'<div class="gs-flags">{"".join(badges_html)}</div>'
+                f'{attrib_html}'
+                f'</div>'
             )
 
         st.markdown(
@@ -1279,7 +2341,7 @@ with tab_sustain:
         sources = sustain.get("sources") or []
         if methodology or sources:
             st.markdown(
-                """
+                textwrap.dedent("""
                 <div class="gs-section">
                     <div>
                         <div class="gs-eyebrow">Layer 05 · methodology + attribution</div>
@@ -1287,7 +2349,7 @@ with tab_sustain:
                     </div>
                     <div class="gs-eyebrow">CC-BY · Etalab · OGL · public domain</div>
                 </div>
-                """,
+                """).strip(),
                 unsafe_allow_html=True,
             )
             col_m, col_s = st.columns(2)
@@ -1325,14 +2387,14 @@ with tab_sustain:
 
 with tab_trace:
     st.markdown(
-        """
+        textwrap.dedent("""
         <div class="gs-section">
             <div>
                 <div class="gs-eyebrow">Audit · most recent run</div>
-                <h2>Decision trace</h2>
+                <h2>Decision <em>trace</em></h2>
             </div>
         </div>
-        """,
+        """).strip(),
         unsafe_allow_html=True,
     )
 
@@ -1392,14 +2454,14 @@ with tab_trace:
 
 with tab_waterfall:
     st.markdown(
-        """
+        textwrap.dedent("""
         <div class="gs-section">
             <div>
                 <div class="gs-eyebrow">Counterfactual breakdown</div>
-                <h2>Naive vs honest carbon savings</h2>
+                <h2>Naive vs <em>honest</em> carbon savings</h2>
             </div>
         </div>
-        """,
+        """).strip(),
         unsafe_allow_html=True,
     )
 
@@ -1423,23 +2485,23 @@ with tab_waterfall:
             measure=["absolute", "relative", "relative", "relative", "total"],
             x=labels,
             y=values,
-            textfont={"family": "JetBrains Mono, monospace", "size": 12, "color": "#f3f6fa"},
-            connector={"line": {"color": "#1f2632", "width": 1, "dash": "dot"}},
+            textfont={"family": "JetBrains Mono, monospace", "size": 12, "color": "#0f172a"},
+            connector={"line": {"color": "#cbd5e1", "width": 1, "dash": "dot"}},
             increasing={"marker": {"color": "#f87171"}},
-            decreasing={"marker": {"color": "#bef264"}},
+            decreasing={"marker": {"color": "#84cc16"}},
             totals={"marker": {"color": "#38bdf8"}},
         )
     )
     fig.update_layout(
         paper_bgcolor="rgba(0,0,0,0)",
         plot_bgcolor="rgba(0,0,0,0)",
-        font={"family": "JetBrains Mono, monospace", "color": "#a8b2c1"},
+        font={"family": "JetBrains Mono, monospace", "color": "#475569"},
         title={
             "text": "gCO₂ per job · 1k → ~635 g",
-            "font": {"family": "Bricolage Grotesque, sans-serif", "size": 18, "color": "#f3f6fa"},
+            "font": {"family": "Bricolage Grotesque, sans-serif", "size": 18, "color": "#0f172a"},
         },
-        xaxis={"gridcolor": "#161b23", "linecolor": "#1f2632"},
-        yaxis={"gridcolor": "#161b23", "linecolor": "#1f2632", "title": "gCO₂"},
+        xaxis={"gridcolor": "#e2e8f0", "linecolor": "#cbd5e1"},
+        yaxis={"gridcolor": "#e2e8f0", "linecolor": "#cbd5e1", "title": "gCO₂"},
         showlegend=False,
         margin={"t": 60, "b": 50, "l": 50, "r": 30},
     )
@@ -1452,14 +2514,14 @@ with tab_waterfall:
 
 with tab_budget:
     st.markdown(
-        """
+        textwrap.dedent("""
         <div class="gs-section">
             <div>
                 <div class="gs-eyebrow">Per-team allocation</div>
-                <h2>Carbon budget</h2>
+                <h2>Carbon <em>budget</em></h2>
             </div>
         </div>
-        """,
+        """).strip(),
         unsafe_allow_html=True,
     )
 
@@ -1487,18 +2549,9 @@ with tab_budget:
             "var(--acc-warn)" if pct < 100 else "var(--acc-alert)"
         )
         st.markdown(
-            f"""
-            <div style="margin: 1rem 0 1.4rem 0;">
-              <div class="gs-eyebrow" style="margin-bottom: 0.5rem;">
-                burn-down · {pct:.1f}% consumed
-              </div>
-              <div style="height: 12px; background: var(--bg-2); border: 1px solid var(--line);
-                          border-radius: 4px; overflow: hidden;">
-                <div style="height: 100%; width: {pct:.1f}%; background: {bar_color};
-                            box-shadow: 0 0 14px {bar_color};"></div>
-              </div>
-            </div>
-            """,
+            textwrap.dedent(f"""
+<div style="margin:1rem 0 1.4rem 0;"><div class="gs-eyebrow" style="margin-bottom:0.5rem;">burn-down · {pct:.1f}% consumed</div><div style="height:12px;background:var(--bg-2);border:1px solid var(--line);border-radius:4px;overflow:hidden;"><div style="height:100%;width:{pct:.1f}%;background:{bar_color};box-shadow:0 0 14px {bar_color};"></div></div></div>
+            """).strip(),
             unsafe_allow_html=True,
         )
 

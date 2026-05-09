@@ -6,13 +6,18 @@ produce the full trace. Pure function, no I/O. Same inputs -> same output.
 The LLM never enters this module.
 
 Modes (integration spec §6):
-    naive             — minimize naive grid-average estimate (the strawman)
+    naive             — minimize naive grid-average estimate (legacy strawman)
     honest            — apply marginal estimator + curtailment heuristic
     curtailment_only  — only consider slots with high renewable share
     negative_price    — only consider slots where the day-ahead market clears
                         below zero. Treats execution carbon as zero in those
                         slots: generators are paying consumers to take the
                         kWh, so no one else was bidding on it.
+    baseline          — carbon-blind LB strawman. Delegates slot selection
+                        to ``api.baseline`` (source-pin / round-robin /
+                        least-loaded / random) and scores the pick with the
+                        same honest carbon model used by ``honest``, so
+                        side-by-side savings comparisons are apples-to-apples.
 """
 from __future__ import annotations
 
@@ -179,6 +184,16 @@ def optimize(
     """
     if not candidates:
         raise ValueError("optimize() requires at least one candidate")
+
+    if job.mode == "baseline":
+        # Delegate to the carbon-blind LB module. Imported here to avoid a
+        # circular import (baseline reuses score_slot).
+        from api import baseline
+
+        return baseline.pick(
+            candidates, job, region_load=region_load,
+            strategy=job.scheduler_strategy,
+        )
 
     trace = [score_slot(slot, job) for slot in candidates]
 

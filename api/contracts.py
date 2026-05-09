@@ -30,7 +30,19 @@ class JobManifest(BaseModel):
     allowed_regions: list[str]
     priority: Literal["low", "medium", "high"] = "medium"
     team: str
-    mode: Literal["naive", "honest", "curtailment_only", "negative_price"] = "honest"
+    mode: Literal[
+        "naive",
+        "honest",
+        "curtailment_only",
+        "negative_price",
+        "baseline",
+    ] = "honest"
+    # Only consulted when mode == "baseline". Picks which carbon-blind LB
+    # heuristic the strawman scheduler runs. Default mirrors the dominant
+    # real-world pattern: pin compute to the data's home region.
+    scheduler_strategy: Literal[
+        "source_pin", "round_robin", "least_loaded", "random"
+    ] = "source_pin"
 
 
 class CarbonComponents(BaseModel):
@@ -46,6 +58,31 @@ class RejectedAlternative(BaseModel):
     reason: str
 
 
+class PipelineStage(BaseModel):
+    """One row in the per-decision pipeline overhead trace."""
+
+    label: str
+    detail: str
+    duration_ms: float
+    energy_wh: float
+    co2_g: float
+
+
+class DecisionOverhead(BaseModel):
+    """Cost ledger for the *act of deciding* (not the workload itself).
+
+    Lets the dashboard contrast "savings delivered" against "overhead burned
+    to compute the savings." A real LB has overhead too — see ``mode``.
+    """
+
+    mode: str
+    host_intensity_g_per_kwh: float
+    stages: list[PipelineStage]
+    total_duration_ms: float
+    total_energy_wh: float
+    total_co2_g: float
+
+
 class Decision(BaseModel):
     job_id: str
     region: str | None  # null on refusal
@@ -57,6 +94,9 @@ class Decision(BaseModel):
     budget_remaining_g: float
     explanation: str
     rejected_alternatives: list[RejectedAlternative] = Field(default_factory=list)
+    # Optional overhead trace. None on refusals where the orchestrator
+    # short-circuited before the full pipeline ran.
+    overhead: DecisionOverhead | None = None
 
 
 class BudgetStatus(BaseModel):
