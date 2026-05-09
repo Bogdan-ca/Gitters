@@ -86,6 +86,8 @@ services:
       - "8501:8501"
     volumes:
       - greenshift-data:/data
+      - ./benchmarks:/app/benchmarks
+      - ./dashboard:/app/dashboard
     restart: unless-stopped
 
   # Cache pre-warmer. Runs the full adapter pipeline once across the next

@@ -17,6 +17,7 @@ Design notes:
 """
 from __future__ import annotations
 
+import json
 import os
 import textwrap
 import time
@@ -29,6 +30,7 @@ import pandas as pd
 import plotly.graph_objects as go
 import pydeck as pdk
 import streamlit as st
+import streamlit.components.v1 as components
 
 import sys as _sys
 _sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -1418,6 +1420,349 @@ def _pipeline_card(pipeline: dict, color: str, header: str, sub: str) -> str:
     )
 
 
+# Real-world-map animation: Leaflet + Carto Positron tiles for the basemap
+# (matches the Live Grid pydeck map) with an SVG overlay that draws arcs and
+# travelling particles for each baseline_region -> greenshift_region pair from
+# the simulator. Self-contained — animates indefinitely off the snapshot it
+# was given, so we render it OUTSIDE the 8 s auto-refresh fragment to avoid
+# resetting the animation on every refresh tick.
+_SIM_ANIMATION_HTML = r"""<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+  integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="">
+<style>
+html,body{margin:0;padding:0;background:#fafbfc;color:#0f172a;
+  font-family:-apple-system,system-ui,sans-serif;overflow:hidden}
+.wrap{position:relative;width:100%;height:560px}
+#map{width:100%;height:100%}
+#fx{position:absolute;inset:0;pointer-events:none;z-index:400}
+.panel{position:absolute;background:rgba(255,255,255,0.95);
+  border:1px solid rgba(15,23,42,0.08);border-radius:6px;
+  box-shadow:0 1px 3px rgba(15,23,42,0.06);z-index:500;backdrop-filter:blur(6px)}
+.controls{top:12px;left:60px;display:flex;gap:6px;align-items:center;padding:6px 10px}
+.controls button{background:transparent;border:1px solid rgba(15,23,42,0.12);
+  color:#0f172a;padding:4px 10px;cursor:pointer;font:inherit;font-size:11px;
+  letter-spacing:.08em;text-transform:uppercase;border-radius:4px;
+  font-family:'JetBrains Mono',ui-monospace,monospace}
+.controls button:hover{border-color:#16a34a;color:#16a34a}
+.controls button.active{background:#16a34a;color:#fff;border-color:#16a34a}
+.stats{bottom:12px;left:12px;display:flex;gap:18px;padding:8px 14px;
+  font-family:'JetBrains Mono',ui-monospace,monospace}
+.stat .v{color:#16a34a;font-size:16px;font-weight:700;font-feature-settings:'tnum'}
+.stat .k{color:#64748b;font-size:9px;letter-spacing:.18em;text-transform:uppercase}
+.legend{bottom:12px;right:12px;padding:6px 10px;
+  font-family:'JetBrains Mono',ui-monospace,monospace;font-size:10px;
+  letter-spacing:.10em;text-transform:uppercase;color:#475569;
+  display:flex;gap:8px;align-items:center}
+.legend .bar{width:120px;height:6px;border-radius:3px;
+  background:linear-gradient(90deg,#22c55e 0%,#84cc16 18%,#facc15 38%,
+    #f97316 64%,#dc2626 88%,#7f1d1d 100%)}
+.banner{top:12px;right:12px;padding:6px 12px;font-size:11px;
+  font-family:'JetBrains Mono',ui-monospace,monospace;color:#475569;
+  letter-spacing:.10em;text-transform:uppercase}
+.banner b{color:#0f172a;font-weight:700}
+.dc-label{background:rgba(255,255,255,0.92);border:1px solid rgba(15,23,42,0.10);
+  border-radius:3px;padding:1px 5px;font-family:'JetBrains Mono',monospace;
+  font-size:10px;color:#0f172a;font-weight:600;white-space:nowrap;
+  pointer-events:none;box-shadow:0 1px 2px rgba(15,23,42,0.05)}
+.leaflet-container{background:#fafbfc !important;font-family:inherit !important}
+</style></head><body>
+<div class="wrap">
+  <div id="map"></div>
+  <svg id="fx"></svg>
+  <div class="panel controls">
+    <button id="btn-play" class="active">&#9208; Pause</button>
+    <button id="btn-1x" class="active">1&times;</button>
+    <button id="btn-3x">3&times;</button>
+    <button id="btn-8x">8&times;</button>
+  </div>
+  <div class="panel banner">
+    <b id="b-pairs">0</b> PAIRS &middot; replaying live simulator decisions
+  </div>
+  <div class="panel stats">
+    <div class="stat"><div class="k">Jobs shifted</div><div class="v" id="s-jobs">0</div></div>
+    <div class="stat"><div class="k">gCO&#8322; saved (replay)</div><div class="v" id="s-saved">0</div></div>
+    <div class="stat"><div class="k">Cleanest now</div><div class="v" id="s-clean">&mdash;</div></div>
+  </div>
+  <div class="panel legend"><span>0</span><div class="bar"></div><span>800+ g/kWh</span></div>
+</div>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+  integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+<script>
+const REGIONS = __REGIONS_JSON__;
+const PAIRS   = __PAIRS_JSON__;
+
+const STOPS = [
+  [0,[34,197,94]], [100,[132,204,22]], [200,[250,204,21]],
+  [350,[249,115,22]], [500,[220,38,38]], [800,[127,29,29]],
+];
+function intensityColor(v) {
+  if (v == null || isNaN(v)) return "rgb(148,163,184)";
+  v = Math.max(0, Math.min(800, v));
+  for (let i = 0; i < STOPS.length - 1; i++) {
+    const [v0, c0] = STOPS[i], [v1, c1] = STOPS[i+1];
+    if (v >= v0 && v <= v1) {
+      const t = (v - v0) / (v1 - v0);
+      return "rgb(" + Math.round(c0[0]+(c1[0]-c0[0])*t) + "," +
+                       Math.round(c0[1]+(c1[1]-c0[1])*t) + "," +
+                       Math.round(c0[2]+(c1[2]-c0[2])*t) + ")";
+    }
+  }
+  return "rgb(127,29,29)";
+}
+
+// ---- Leaflet basemap (Carto Positron — same tiles the Live Grid map uses) -
+const map = L.map("map", {
+  zoomControl: true, attributionControl: false,
+  worldCopyJump: true, preferCanvas: true,
+}).setView([45, 0], 3);
+L.tileLayer("https://basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png", {
+  maxZoom: 8, minZoom: 2,
+}).addTo(map);
+
+// Fit to the data centers we actually have so the camera matches /live.
+if (REGIONS.length > 0) {
+  const bounds = L.latLngBounds(REGIONS.map(r => [r.lat, r.lng]));
+  map.fitBounds(bounds.pad(0.18), {animate: false});
+}
+
+// ---- Data-center markers (one per region) --------------------------------
+const dcByCode = {};
+for (const r of REGIONS) {
+  const fill = intensityColor(r.intensity);
+  const marker = L.circleMarker([r.lat, r.lng], {
+    radius: 9,
+    color: "#0f172a", weight: 1.2,
+    fillColor: fill, fillOpacity: 0.95,
+    pane: "markerPane",
+  }).addTo(map);
+  marker.bindTooltip(
+    "<b>" + (r.name || r.code) + "</b><br>" +
+    (r.intensity != null ? r.intensity.toFixed(0) + " gCO₂/kWh" : "n/a") +
+    " &middot; " + (r.renewable_pct != null ? r.renewable_pct.toFixed(0) + "% renew" : "")
+  );
+  const lbl = L.marker([r.lat, r.lng], {
+    icon: L.divIcon({
+      className: "dc-label", html: r.code,
+      iconSize: null, iconAnchor: [-14, 6],
+    }),
+    interactive: false,
+  }).addTo(map);
+  dcByCode[r.code] = {marker, label: lbl, lat: r.lat, lng: r.lng,
+                      intensity: r.intensity, name: r.name || r.code};
+}
+
+// ---- SVG overlay we draw arcs/particles into ------------------------------
+const svgNS = "http://www.w3.org/2000/svg";
+const fx = document.getElementById("fx");
+function sizeFx() {
+  const w = map.getSize();
+  fx.setAttribute("width",  w.x);
+  fx.setAttribute("height", w.y);
+  fx.setAttribute("viewBox", "0 0 " + w.x + " " + w.y);
+}
+sizeFx();
+map.on("resize zoomend moveend zoomanim", sizeFx);
+
+// ---- Animation state ------------------------------------------------------
+let playing = true, speedMul = 1;
+let lastFrame = performance.now();
+let pendingSpawn = 0, jobsShifted = 0, gSavedReplay = 0;
+const activeJobs = [];
+const SPAWN_HZ = 1.2;     // jobs/sec at 1x
+const JOB_DUR  = 2400;    // ms per job at 1x
+let pairCursor = 0;
+
+// Build a usable pair list. Prefer real simulator pairs; fall back to
+// "dirty -> cleanest" so the animation still does something useful when the
+// simulator hasn't been started yet.
+let flowList = PAIRS.filter(p =>
+  p.src && p.dst && p.src !== p.dst &&
+  dcByCode[p.src] && dcByCode[p.dst]
+);
+if (flowList.length === 0 && REGIONS.length >= 2) {
+  const sorted = REGIONS.slice().sort(
+    (a,b) => (a.intensity ?? 9e9) - (b.intensity ?? 9e9)
+  );
+  const cleanest = sorted.slice(0, Math.max(1, Math.ceil(sorted.length/3)));
+  const dirty    = sorted.slice(-Math.max(1, Math.ceil(sorted.length/3)));
+  flowList = [];
+  for (const s of dirty) for (const d of cleanest) {
+    if (s.code === d.code) continue;
+    const saved = Math.max(0, (s.intensity ?? 0) - (d.intensity ?? 0)) * 8;
+    flowList.push({src: s.code, dst: d.code, saved_g: saved});
+  }
+}
+document.getElementById("b-pairs").textContent = flowList.length;
+
+function nextPair() {
+  if (flowList.length === 0) return null;
+  const p = flowList[pairCursor % flowList.length];
+  pairCursor += 1;
+  return p;
+}
+
+function spawnJob() {
+  const p = nextPair();
+  if (!p) return;
+  activeJobs.push({
+    src: p.src, dst: p.dst,
+    saved: p.saved_g || 0,
+    t0: performance.now(),
+    dur: JOB_DUR,
+  });
+}
+
+function projectXY(latlng) {
+  const pt = map.latLngToContainerPoint(latlng);
+  return [pt.x, pt.y];
+}
+function bezierAt(x1,y1,cx,cy,x2,y2,t) {
+  const u = 1-t;
+  return [u*u*x1 + 2*u*t*cx + t*t*x2,
+          u*u*y1 + 2*u*t*cy + t*t*y2];
+}
+
+function tick(now) {
+  const dt = Math.min(0.1, (now - lastFrame) / 1000);
+  lastFrame = now;
+
+  if (playing) {
+    pendingSpawn += dt * SPAWN_HZ * speedMul;
+    while (pendingSpawn >= 1) { spawnJob(); pendingSpawn -= 1; }
+  }
+
+  // Wipe and redraw the FX layer each frame — bounded by ~ activeJobs count.
+  while (fx.firstChild) fx.removeChild(fx.firstChild);
+
+  let cleanestCode = null, cleanestVal = Infinity;
+  for (const r of REGIONS) {
+    if (r.intensity != null && r.intensity < cleanestVal) {
+      cleanestVal = r.intensity; cleanestCode = r.code;
+    }
+  }
+
+  for (let i = activeJobs.length - 1; i >= 0; i--) {
+    const job = activeJobs[i];
+    const tParam = (now - job.t0) / (job.dur / Math.max(1, speedMul));
+    if (tParam >= 1) {
+      activeJobs.splice(i, 1);
+      jobsShifted += 1;
+      gSavedReplay += job.saved;
+      continue;
+    }
+    const s = dcByCode[job.src], d = dcByCode[job.dst];
+    if (!s || !d) { activeJobs.splice(i, 1); continue; }
+    const [sx, sy] = projectXY([s.lat, s.lng]);
+    const [dx, dy] = projectXY([d.lat, d.lng]);
+    const mx = dx - sx, my = dy - sy, L = Math.hypot(mx, my) || 1;
+    const lift = Math.min(110, L * 0.28);
+    const nx = -my / L, ny = mx / L;
+    const cx = (sx + dx) / 2 + nx * lift;
+    const cy = (sy + dy) / 2 + ny * lift;
+
+    const path = document.createElementNS(svgNS, "path");
+    path.setAttribute("d", "M " + sx + " " + sy + " Q " + cx + " " + cy + " " + dx + " " + dy);
+    path.setAttribute("fill", "none");
+    path.setAttribute("stroke", "#16a34a");
+    path.setAttribute("stroke-width", "1.4");
+    path.setAttribute("stroke-linecap", "round");
+    const a = tParam < 0.15 ? tParam / 0.15 : (1 - tParam) / 0.85;
+    path.setAttribute("opacity", (a * 0.55).toFixed(3));
+    fx.appendChild(path);
+
+    const [px, py] = bezierAt(sx, sy, cx, cy, dx, dy, tParam);
+    const part = document.createElementNS(svgNS, "circle");
+    part.setAttribute("cx", px); part.setAttribute("cy", py);
+    part.setAttribute("r", 4);
+    part.setAttribute("fill", "#16a34a");
+    part.setAttribute("filter", "drop-shadow(0 0 6px rgba(22,163,74,0.55))");
+    fx.appendChild(part);
+
+    // Pulse on the destination as the particle nears it.
+    if (tParam > 0.85) {
+      const pulse = document.createElementNS(svgNS, "circle");
+      pulse.setAttribute("cx", dx); pulse.setAttribute("cy", dy);
+      const r = 8 + (tParam - 0.85) * 60;
+      pulse.setAttribute("r", r);
+      pulse.setAttribute("fill", "none");
+      pulse.setAttribute("stroke", "#16a34a");
+      pulse.setAttribute("stroke-width", "1.5");
+      pulse.setAttribute("opacity", (1 - (tParam - 0.85) / 0.15) * 0.5);
+      fx.appendChild(pulse);
+    }
+  }
+
+  document.getElementById("s-jobs").textContent = jobsShifted;
+  document.getElementById("s-saved").textContent =
+    gSavedReplay >= 1000 ? (gSavedReplay/1000).toFixed(1) + "k" : gSavedReplay.toFixed(0);
+  document.getElementById("s-clean").textContent = cleanestCode || "—";
+
+  requestAnimationFrame(tick);
+}
+requestAnimationFrame(tick);
+
+// ---- Controls -------------------------------------------------------------
+const btnPlay = document.getElementById("btn-play");
+btnPlay.addEventListener("click", () => {
+  playing = !playing;
+  btnPlay.innerHTML = playing ? "&#9208; Pause" : "&#9654; Play";
+  btnPlay.classList.toggle("active", playing);
+});
+function setSpeed(mul, btnId) {
+  speedMul = mul;
+  for (const id of ["btn-1x","btn-3x","btn-8x"]) {
+    document.getElementById(id).classList.toggle("active", id === btnId);
+  }
+}
+document.getElementById("btn-1x").addEventListener("click", () => setSpeed(1, "btn-1x"));
+document.getElementById("btn-3x").addEventListener("click", () => setSpeed(3, "btn-3x"));
+document.getElementById("btn-8x").addEventListener("click", () => setSpeed(8, "btn-8x"));
+</script></body></html>
+"""
+
+
+def _simulation_animation_html(
+    live_regions: list[dict],
+    pairs: list[dict] | None = None,
+) -> str:
+    """Render the Leaflet animation with real region + simulator-pair data.
+
+    ``live_regions`` comes from ``GET /live`` (already has lat/lng, current
+    intensity, renewable share). ``pairs`` is a slice of the most recent
+    ``GET /simulation/pairs`` results — we use ``baseline_region`` -> ``greenshift_region``
+    as src/dst and ``saved_g`` to weight the visible carbon savings.
+    """
+    pts = [
+        {
+            "code": r["region"],
+            "lat": r.get("lat"),
+            "lng": r.get("lng"),
+            "name": r.get("display_name", r["region"]),
+            "intensity": r.get("intensity_g_per_kwh"),
+            "renewable_pct": r.get("renewable_share_pct"),
+        }
+        for r in live_regions
+        if r.get("lat") is not None and r.get("lng") is not None
+    ]
+    flow_pairs: list[dict] = []
+    for p in (pairs or []):
+        src = p.get("baseline_region")
+        dst = p.get("greenshift_region")
+        if not src or not dst or src == dst:
+            continue
+        flow_pairs.append({
+            "src": src,
+            "dst": dst,
+            "saved_g": float(p.get("saved_g") or 0.0),
+        })
+    return (
+        _SIM_ANIMATION_HTML
+        .replace("__REGIONS_JSON__", json.dumps(pts))
+        .replace("__PAIRS_JSON__", json.dumps(flow_pairs))
+    )
+
+
 @st.fragment(run_every=8.0)
 def _simulation_panel() -> None:
     """The whole SIMULATION tab body, scoped as a fragment.
@@ -1864,6 +2209,18 @@ def _simulation_panel() -> None:
 
 # ===========================================================================
 with tab_sim:
+    # Render the world-map animation ONCE per full rerun (outside the
+    # @st.fragment below) so the Leaflet basemap and SVG animation aren't
+    # torn down and rebuilt on every 8 s auto-refresh — that was the source
+    # of the flicker / "error after some seconds". The JS animation loops
+    # off the snapshot of regions + pairs we hand it.
+    _anim_pairs_payload = fetch_simulation_pairs(hours=6, limit=80) or {}
+    _anim_pairs_list = (_anim_pairs_payload.get("pairs") or [])
+    components.html(
+        _simulation_animation_html(regions, _anim_pairs_list),
+        height=580,
+        scrolling=False,
+    )
     _simulation_panel()
 
 
@@ -2691,11 +3048,15 @@ with tab_trace:
         )
     else:
         decision = decisions[0]
-        components = decision.get("components", {}) or {}
+        # NB: don't name this `components` — it would shadow the
+        # ``streamlit.components.v1`` module imported at the top of the file
+        # at module scope, breaking ``components.html(...)`` everywhere else
+        # (including the simulation-panel animation).
+        carbon_components = decision.get("components", {}) or {}
 
         col_a, col_b, col_c, col_d = st.columns(4)
         col_a.metric("Region", decision.get("region") or "REFUSED")
-        col_b.metric("Total carbon (g)", f"{components.get('total_carbon_g', 0):,.1f}")
+        col_b.metric("Total carbon (g)", f"{carbon_components.get('total_carbon_g', 0):,.1f}")
         col_c.metric("Naive baseline (g)", f"{decision.get('naive_estimate_g', 0):,.1f}")
         col_d.metric(
             "Honest savings (g)",
@@ -2714,10 +3075,10 @@ with tab_trace:
         )
 
         breakdown = pd.DataFrame([{
-            "execution_g":     components.get("execution_carbon_g"),
-            "transfer_g":      components.get("transfer_carbon_g"),
-            "coldstart_g":     components.get("coldstart_carbon_g"),
-            "total_g":         components.get("total_carbon_g"),
+            "execution_g":     carbon_components.get("execution_carbon_g"),
+            "transfer_g":      carbon_components.get("transfer_carbon_g"),
+            "coldstart_g":     carbon_components.get("coldstart_carbon_g"),
+            "total_g":         carbon_components.get("total_carbon_g"),
             "curtailment":     decision.get("curtailment_active"),
             "budget_remain_g": decision.get("budget_remaining_g"),
         }])
