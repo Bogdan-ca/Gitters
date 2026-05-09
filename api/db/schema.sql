@@ -41,20 +41,28 @@ CREATE TABLE IF NOT EXISTS decisions (
 
 CREATE INDEX IF NOT EXISTS idx_decisions_team_time ON decisions(team, decided_at);
 
--- Static reference: 5 supported regions and their EIC/EmapsZone codes
+-- Static reference: 5 supported regions, EIC/EmapsZone, AWS/Azure mappings
 CREATE TABLE IF NOT EXISTS regions (
     code            TEXT PRIMARY KEY,  -- DE, DK1, ES, RO, FR
     emaps_zone      TEXT NOT NULL,
     entsoe_eic      TEXT NOT NULL,
     display_name    TEXT NOT NULL,
     lat             REAL NOT NULL,
-    lng             REAL NOT NULL
+    lng             REAL NOT NULL,
+    aws_region      TEXT,
+    azure_region    TEXT
 );
 
--- Seed the 5 regions. Re-running init is idempotent.
-INSERT OR IGNORE INTO regions (code, emaps_zone, entsoe_eic, display_name, lat, lng) VALUES
-    ('DE',  'DE',     '10Y1001A1001A83F', 'Germany',     51.1657, 10.4515),
-    ('DK1', 'DK-DK1', '10YDK-1--------W', 'Denmark West', 56.2639,  9.5018),
-    ('ES',  'ES',     '10YES-REE------0', 'Spain',       40.4637, -3.7492),
-    ('RO',  'RO',     '10YRO-TEL------P', 'Romania',     45.9432, 24.9668),
-    ('FR',  'FR',     '10YFR-RTE------C', 'France',      46.6034,  1.8883);
+-- Seed the 6 regions. Re-running init is idempotent.
+-- Lat/lng are capital-city coords (matches integration spec §1).
+-- DK1 maps to eu-north-1/swedencentral (Nordic grid proxy — DK1 has no direct cloud region).
+-- RO maps to eu-central-1/germanywestcentral (no Romanian cloud region; Frankfurt is closest by latency).
+-- GB is the UK demo zone, served by the no-auth UK Carbon Intensity API (NESO).
+INSERT OR IGNORE INTO regions
+    (code, emaps_zone, entsoe_eic, display_name, lat, lng, aws_region, azure_region) VALUES
+    ('DE',  'DE',     '10Y1001A1001A83F', 'Germany',       52.52, 13.40, 'eu-central-1', 'germanywestcentral'),
+    ('DK1', 'DK-DK1', '10YDK-1--------W', 'Denmark West',  56.16, 10.20, 'eu-north-1',   'swedencentral'),
+    ('ES',  'ES',     '10YES-REE------0', 'Spain',         40.42, -3.70, 'eu-south-2',   'spaincentral'),
+    ('RO',  'RO',     '10YRO-TEL------P', 'Romania',       44.43, 26.10, 'eu-central-1', 'germanywestcentral'),
+    ('FR',  'FR',     '10YFR-RTE------C', 'France',        48.85,  2.35, 'eu-west-3',    'francecentral'),
+    ('GB',  'GB',     '10YGB----------A', 'Great Britain', 51.51, -0.13, 'eu-west-2',    'uksouth');

@@ -45,5 +45,36 @@ services:
       - greenshift-data:/data
     restart: unless-stopped
 
+  # Load balancer simulator. Lives in the `simulator` profile so a vanilla
+  # `docker compose up` does not start it (the dashboard is the default UX);
+  # opt in with `docker compose --profile simulator up simulator`. Attach
+  # with `docker attach greenshift-simulator` to see the live ANSI dashboard.
+  simulator:
+    image: greenshift:latest
+    container_name: greenshift-simulator
+    profiles: ["simulator"]
+    depends_on:
+      api:
+        condition: service_healthy
+    environment:
+      GREENSHIFT_API: http://api:8000
+      LB_RPS: "4"
+      LB_PATTERN: "wave"
+      LB_DURATION: "300"
+      LB_WORKERS: "16"
+    command:
+      - sh
+      - -c
+      - >-
+        python scripts/load_balancer.py
+        --api "$$GREENSHIFT_API"
+        --rps "$$LB_RPS"
+        --pattern "$$LB_PATTERN"
+        --duration "$$LB_DURATION"
+        --workers "$$LB_WORKERS"
+    tty: true        # keep ANSI colors / cursor codes intact
+    stdin_open: true
+    restart: "no"
+
 volumes:
   greenshift-data:

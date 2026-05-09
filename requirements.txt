@@ -5,8 +5,12 @@ httpx>=0.27
 aiosqlite>=0.19
 python-dotenv>=1.0
 
-# LLM
-openai>=1.30
+# LLM providers — every one is imported lazily, so missing packages just
+# trigger silent-skip in the agent's fallback chain.
+openai>=1.30                 # also used as the OpenAI-compatible client for Groq, Cerebras, OpenRouter
+google-generativeai>=0.7     # Gemini
+mistralai>=1.0               # Mistral La Plateforme
+cohere>=5.0                  # Cohere
 
 # External data
 entsoe-py>=0.6.2

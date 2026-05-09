@@ -10,14 +10,18 @@ from datetime import datetime
 
 from fastapi import FastAPI, HTTPException, Query
 
-from api import budget, decisions, orchestrator
+from api import budget, decisions, load, orchestrator
 from api.contracts import BudgetStatus, Decision, JobManifest
-from api.db.connection import init_db
+from api.db.connection import connect, init_db
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await init_db()
+    async with connect() as conn:
+        cur = await conn.execute("SELECT code FROM regions")
+        rows = await cur.fetchall()
+    await load.configure([r["code"] for r in rows])
     yield
 
 
@@ -55,3 +59,18 @@ async def list_decisions(
     limit: int = Query(50, ge=1, le=1000),
 ) -> list[Decision]:
     return await decisions.list_recent(team=team, since=since, limit=limit)
+
+
+@app.get("/load")
+async def get_load() -> dict:
+    """Per-region utilization snapshot — drives the LB simulator dashboard."""
+    snap = await load.snapshot()
+    regions = [s.as_dict() for s in snap]
+    total_active = sum(s.active for s in snap)
+    total_capacity = sum(s.capacity for s in snap)
+    return {
+        "regions": regions,
+        "total_active": total_active,
+        "total_capacity": total_capacity,
+        "fleet_utilization": (total_active / total_capacity) if total_capacity else 0.0,
+    }

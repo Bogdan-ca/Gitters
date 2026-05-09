@@ -1,14 +1,20 @@
 """Job lifecycle.
 
-For each incoming JobManifest: enumerate (region x hour) candidates,
-hydrate via adapters, optimize, check budget, explain, log, return.
+For each incoming JobManifest:
+ 1. enumerate (region x hour) candidates up to the deadline
+ 2. hydrate the whole batch through every adapter in spec §3 order
+ 3. optimize, check budget, explain, log, return
+
+The orchestrator never knows which adapter produced which field on the
+unified ``CandidateSlot`` — that's the whole point of the integration spec.
 """
 from __future__ import annotations
 
+import logging
 from datetime import datetime, timedelta, timezone
 
-from api import budget, decisions, optimizer
-from api.adapters import carbon, curtailment
+from api import budget, decisions, load, optimizer
+from api.adapters import all_adapters
 from api.agent import explain
 from api.budget import BudgetRefusal
 from api.contracts import (
@@ -19,62 +25,48 @@ from api.contracts import (
 )
 from api.db.connection import connect
 
-_MAX_SLOTS = 48
+log = logging.getLogger("greenshift.orchestrator")
 
-# Conservative fallbacks when adapters fail; documented as mock numbers so the
-# endpoint surface still works without API keys.
-_MOCK_INTENSITY = 350.0
-_MOCK_FOSSIL = 40.0
-_MOCK_CURTAILMENT = 0.0
+# 5 regions × 48 hours = 240. Sized for the full prewarm horizon so the
+# optimizer can reach negative-price slots that often land tomorrow midday.
+_MAX_SLOTS = 240
+_MAX_HOURS_PER_REGION = 48
 
 
-async def _allowed_regions(job: JobManifest) -> list[tuple[str, str]]:
+async def _allowed_regions(job: JobManifest) -> list[str]:
     async with connect() as conn:
-        cur = await conn.execute("SELECT code, emaps_zone FROM regions")
+        cur = await conn.execute("SELECT code FROM regions")
         rows = await cur.fetchall()
     allowed = set(job.allowed_regions)
-    return [(r["code"], r["emaps_zone"]) for r in rows if r["code"] in allowed]
-
-
-async def _hydrate(region: str, zone: str, when: datetime) -> CandidateSlot:
-    try:
-        latest = await carbon.latest(zone)
-        intensity = float(latest.get("carbonIntensity", _MOCK_INTENSITY))
-        fossil = float(latest.get("fossilFuelPercentage", _MOCK_FOSSIL))
-    except Exception:
-        intensity, fossil = _MOCK_INTENSITY, _MOCK_FOSSIL
-    try:
-        curt = float(await curtailment.curtailed_mwh(zone, when))
-    except Exception:
-        curt = _MOCK_CURTAILMENT
-    return CandidateSlot(
-        region=region,
-        start_time=when,
-        intensity_g_per_kwh=intensity,
-        fossil_pct=fossil,
-        curtailment_mwh=curt,
-    )
+    return [r["code"] for r in rows if r["code"] in allowed]
 
 
 async def _build_candidates(job: JobManifest) -> list[CandidateSlot]:
     regions = await _allowed_regions(job)
     if not regions:
         return []
-    now = datetime.now(timezone.utc)
+    now = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
     deadline = job.deadline
     if deadline.tzinfo is None:
         deadline = deadline.replace(tzinfo=timezone.utc)
-    hours = max(1, int((deadline - now).total_seconds() // 3600))
+    hours_remaining = max(1, int((deadline - now).total_seconds() // 3600))
     per_region = max(1, _MAX_SLOTS // len(regions))
-    hours = min(hours, per_region)
+    hours = min(hours_remaining, per_region, _MAX_HOURS_PER_REGION)
 
     slots: list[CandidateSlot] = []
-    for region, zone in regions:
+    for region in regions:
         for h in range(hours):
-            when = now + timedelta(hours=h)
-            slots.append(await _hydrate(region, zone, when))
+            slots.append(CandidateSlot(region=region, start_time=now + timedelta(hours=h)))
             if len(slots) >= _MAX_SLOTS:
-                return slots
+                break
+        if len(slots) >= _MAX_SLOTS:
+            break
+
+    for adapter in all_adapters():
+        try:
+            slots = await adapter.hydrate(slots)
+        except Exception as exc:
+            log.warning("adapter %s failed: %s", adapter.name, exc)
     return slots
 
 
@@ -103,7 +95,9 @@ async def run(job: JobManifest) -> Decision:
     if not candidates:
         raise RuntimeError("no candidate slots could be hydrated")
 
-    best, trace = optimizer.optimize(candidates, job)
+    candidate_regions = {c.region for c in candidates}
+    region_load = await load.utilization_map(candidate_regions)
+    best, trace = optimizer.optimize(candidates, job, region_load=region_load)
 
     try:
         status = await budget.check(job, best.total_g)
@@ -134,6 +128,24 @@ async def run(job: JobManifest) -> Decision:
         explanation=explanation,
         rejected_alternatives=rejected,
     )
+
+    # Hand the assignment to the simulated server fleet. If every region was
+    # saturated _load_filter still returned the unfiltered minimum, so this
+    # call may itself reject — we surface that via the explanation field so
+    # the LB simulator can show queue / overload pressure.
+    outcome = await load.record_assignment(best.slot.region)
+    if outcome.rejected:
+        decision_explanation = (
+            f"{explanation}  [fleet rejected: {best.slot.region} saturated]"
+        )
+    elif outcome.failed:
+        decision_explanation = (
+            f"{explanation}  [fleet error simulated on {best.slot.region}]"
+        )
+    else:
+        decision_explanation = explanation
+
+    decision = decision.model_copy(update={"explanation": decision_explanation})
 
     await budget.record(job.team, job.job_id, best.total_g)
     await decisions.write(decision, job.team, job.mode)

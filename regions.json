@@ -1,0 +1,8 @@
+{
+  "DE":  {"emaps": "DE",     "entsoe_eic": "10Y1001A1001A83F", "lat": 52.52, "lng": 13.40, "aws_region": "eu-central-1", "azure_region": "germanywestcentral", "display_name": "Germany"},
+  "DK1": {"emaps": "DK-DK1", "entsoe_eic": "10YDK-1--------W", "lat": 56.16, "lng": 10.20, "aws_region": "eu-north-1",   "azure_region": "swedencentral",       "display_name": "Denmark West"},
+  "ES":  {"emaps": "ES",     "entsoe_eic": "10YES-REE------0", "lat": 40.42, "lng": -3.70, "aws_region": "eu-south-2",   "azure_region": "spaincentral",        "display_name": "Spain"},
+  "RO":  {"emaps": "RO",     "entsoe_eic": "10YRO-TEL------P", "lat": 44.43, "lng": 26.10, "aws_region": "eu-central-1", "azure_region": "germanywestcentral", "display_name": "Romania"},
+  "FR":  {"emaps": "FR",     "entsoe_eic": "10YFR-RTE------C", "lat": 48.85, "lng":  2.35, "aws_region": "eu-west-3",    "azure_region": "francecentral",       "display_name": "France"},
+  "GB":  {"emaps": "GB",     "entsoe_eic": "10YGB----------A", "lat": 51.51, "lng": -0.13, "aws_region": "eu-west-2",    "azure_region": "uksouth",             "display_name": "Great Britain"}
+}

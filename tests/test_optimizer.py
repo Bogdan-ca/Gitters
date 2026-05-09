@@ -69,3 +69,59 @@ def test_naive_mode_picks_min_naive():
     min_naive = min(r.naive_g for r in trace)
 
     assert best.naive_g == min_naive
+
+
+def test_negative_price_mode_prefers_negative_price_slot():
+    job = make_job(mode="negative_price", source_region="DE",
+                   allowed_regions=["DE", "FR", "ES"])
+    base = datetime(2026, 5, 9, 12, 0, tzinfo=timezone.utc)
+    slots = [
+        # FR is normally cleanest, but ES has a negative-price slot which
+        # should win in negative_price mode.
+        CandidateSlot(region="FR", start_time=base, intensity_g_per_kwh=80.0,
+                      fossil_pct=10.0, day_ahead_price_eur_per_mwh=20.0),
+        CandidateSlot(region="ES", start_time=base, intensity_g_per_kwh=200.0,
+                      fossil_pct=15.0, day_ahead_price_eur_per_mwh=-18.0,
+                      is_negative_price=True),
+    ]
+    best, _ = optimize(slots, job)
+    assert best.slot.region == "ES"
+    assert best.execution_g == 0.0
+    assert best.negative_price_active is True
+
+
+def test_negative_price_mode_falls_back_when_no_negative_slots():
+    job = make_job(mode="negative_price")
+    slots = make_slots()  # none flagged is_negative_price
+    best, _ = optimize(slots, job)
+    # Falls back to global minimum so the endpoint still returns a decision.
+    assert best.slot.region == "FR"  # FR is cleanest
+
+
+def test_honest_mode_zeroes_execution_for_negative_price_slot():
+    job = make_job(mode="honest", source_region="ES",
+                   allowed_regions=["ES"])
+    base = datetime(2026, 5, 9, 12, 0, tzinfo=timezone.utc)
+    slots = [
+        CandidateSlot(region="ES", start_time=base, intensity_g_per_kwh=200.0,
+                      fossil_pct=15.0, is_negative_price=True,
+                      day_ahead_price_eur_per_mwh=-18.0),
+    ]
+    best, _ = optimize(slots, job)
+    assert best.execution_g == 0.0
+    assert best.total_g == 0.0  # same-region, no transfer / coldstart either
+
+
+def test_renewable_share_heuristic_discounts_execution():
+    job = make_job(mode="honest", source_region="DE",
+                   allowed_regions=["DE"], estimated_kwh=10.0, data_size_gb=0.0)
+    base = datetime(2026, 5, 9, 12, 0, tzinfo=timezone.utc)
+    slot = CandidateSlot(
+        region="DE", start_time=base, intensity_g_per_kwh=200.0, fossil_pct=15.0,
+        wind_mw=600.0, solar_mw=200.0, total_generation_mw=1000.0,  # 80% renewable
+    )
+    best, _ = optimize([slot], job)
+    # Without the discount: 10 kWh * 200 g/kWh = 2000 g.
+    # With the 0.3 discount: 600 g.
+    assert best.execution_g == 600.0
+    assert best.curtailment_active is True
