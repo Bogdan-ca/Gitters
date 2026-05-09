@@ -1,0 +1,15 @@
+[theme]
+# GreenShift dashboard is a light, Tesla-style SaaS surface. We pin the
+# theme to ``light`` here because Streamlit's pydeck_chart picks the
+# basemap (Carto Positron vs Dark Matter) from the active theme — left
+# at default, browsers in dark-mode get the dark Carto tiles, which
+# makes the transcontinental map look black.
+base = "light"
+primaryColor = "#65a30d"
+backgroundColor = "#f6f7fb"
+secondaryBackgroundColor = "#ffffff"
+textColor = "#0f172a"
+font = "sans serif"
+
+[browser]
+gatherUsageStats = false

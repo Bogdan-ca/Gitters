@@ -11,9 +11,10 @@ unified ``CandidateSlot`` — that's the whole point of the integration spec.
 from __future__ import annotations
 
 import logging
+import time
 from datetime import datetime, timedelta, timezone
 
-from api import budget, decisions, load, optimizer
+from api import budget, decisions, load, optimizer, overhead
 from api.adapters import all_adapters
 from api.agent import explain
 from api.budget import BudgetRefusal
@@ -21,6 +22,7 @@ from api.contracts import (
     CandidateSlot,
     CarbonComponents,
     Decision,
+    DecisionOverhead,
     JobManifest,
 )
 from api.db.connection import connect
@@ -41,10 +43,19 @@ async def _allowed_regions(job: JobManifest) -> list[str]:
     return [r["code"] for r in rows if r["code"] in allowed]
 
 
-async def _build_candidates(job: JobManifest) -> list[CandidateSlot]:
+async def _build_candidates(job: JobManifest) -> tuple[list[CandidateSlot], dict[str, float], int]:
+    """Build + hydrate candidates. Returns ``(slots, timings_ms, adapter_count)``.
+
+    Timings are split between pure slot enumeration and adapter hydration so
+    the overhead trace can attribute time to each pipeline stage separately.
+    """
+    timings: dict[str, float] = {"build_ms": 0.0, "hydrate_ms": 0.0}
+    t0 = time.perf_counter()
+
     regions = await _allowed_regions(job)
     if not regions:
-        return []
+        timings["build_ms"] = (time.perf_counter() - t0) * 1000.0
+        return [], timings, 0
     now = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
     deadline = job.deadline
     if deadline.tzinfo is None:
@@ -62,12 +73,18 @@ async def _build_candidates(job: JobManifest) -> list[CandidateSlot]:
         if len(slots) >= _MAX_SLOTS:
             break
 
-    for adapter in all_adapters():
+    timings["build_ms"] = (time.perf_counter() - t0) * 1000.0
+
+    t1 = time.perf_counter()
+    adapters = all_adapters()
+    for adapter in adapters:
         try:
             slots = await adapter.hydrate(slots)
         except Exception as exc:
             log.warning("adapter %s failed: %s", adapter.name, exc)
-    return slots
+    timings["hydrate_ms"] = (time.perf_counter() - t1) * 1000.0
+
+    return slots, timings, len(adapters)
 
 
 def _refusal_decision(job: JobManifest, refusal: BudgetRefusal) -> Decision:
@@ -91,25 +108,56 @@ def _refusal_decision(job: JobManifest, refusal: BudgetRefusal) -> Decision:
 
 
 async def run(job: JobManifest) -> Decision:
-    candidates = await _build_candidates(job)
+    timings: dict[str, float] = {}
+    candidates, build_timings, adapter_count = await _build_candidates(job)
+    timings.update(build_timings)
     if not candidates:
         raise RuntimeError("no candidate slots could be hydrated")
 
     candidate_regions = {c.region for c in candidates}
     region_load = await load.utilization_map(candidate_regions)
-    best, trace = optimizer.optimize(candidates, job, region_load=region_load)
 
+    t = time.perf_counter()
+    best, trace = optimizer.optimize(candidates, job, region_load=region_load)
+    timings["optimize_ms"] = (time.perf_counter() - t) * 1000.0
+
+    t = time.perf_counter()
     try:
         status = await budget.check(job, best.total_g)
     except BudgetRefusal as refusal:
         decision = _refusal_decision(job, refusal)
         await decisions.write(decision, job.team, job.mode)
         return decision
+    timings["budget_ms"] = (time.perf_counter() - t) * 1000.0
 
-    explanation, rejected = await explain(job, best, trace)
+    # The baseline LB strawman doesn't ask an LLM why it picked anything —
+    # it just picked. Skip the explanation call to keep the comparison
+    # honest, and so the overhead trace correctly attributes 0 LLM cost
+    # to the baseline pipeline.
+    skip_llm = job.mode == "baseline"
+    if skip_llm:
+        explanation = (
+            f"{best.slot.region} selected by carbon-blind {job.scheduler_strategy} "
+            f"LB. Total {best.total_g:.0f} gCO2 (scored honestly for comparison)."
+        )
+        rejected = []
+        timings["explain_ms"] = 0.0
+    else:
+        t = time.perf_counter()
+        explanation, rejected = await explain(job, best, trace)
+        timings["explain_ms"] = (time.perf_counter() - t) * 1000.0
 
     naive_estimate_g = max(r.naive_g for r in trace)
     honest_savings_g = naive_estimate_g - best.total_g
+
+    overhead_payload = overhead.estimate(
+        mode=job.mode,
+        slots=len(candidates),
+        adapters=adapter_count,
+        llm_called=not skip_llm,
+        timings_ms=timings,
+        intensity_g_per_kwh=best.slot.intensity_g_per_kwh or None,
+    )
 
     decision = Decision(
         job_id=job.job_id,
@@ -127,12 +175,14 @@ async def run(job: JobManifest) -> Decision:
         budget_remaining_g=status.remaining_g - best.total_g,
         explanation=explanation,
         rejected_alternatives=rejected,
+        overhead=DecisionOverhead.model_validate(overhead_payload),
     )
 
     # Hand the assignment to the simulated server fleet. If every region was
     # saturated _load_filter still returned the unfiltered minimum, so this
     # call may itself reject — we surface that via the explanation field so
     # the LB simulator can show queue / overload pressure.
+    t = time.perf_counter()
     outcome = await load.record_assignment(best.slot.region)
     if outcome.rejected:
         decision_explanation = (
@@ -149,4 +199,5 @@ async def run(job: JobManifest) -> Decision:
 
     await budget.record(job.team, job.job_id, best.total_g)
     await decisions.write(decision, job.team, job.mode)
+    timings["write_ms"] = (time.perf_counter() - t) * 1000.0
     return decision

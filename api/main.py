@@ -5,12 +5,22 @@ serializes Decision / BudgetStatus responses. No business logic here.
 """
 from __future__ import annotations
 
+import os
 from contextlib import asynccontextmanager
 from datetime import datetime
 
 from fastapi import FastAPI, HTTPException, Query
 
-from api import budget, decisions, live, load, orchestrator, sustainability
+from api import (
+    budget,
+    decisions,
+    insights,
+    live,
+    load,
+    orchestrator,
+    simulator,
+    sustainability,
+)
 from api.contracts import (
     BudgetStatus,
     Decision,
@@ -30,7 +40,20 @@ async def lifespan(app: FastAPI):
         cur = await conn.execute("SELECT code FROM regions")
         rows = await cur.fetchall()
     await load.configure([r["code"] for r in rows])
-    yield
+
+    # Auto-start the simulator unless explicitly disabled. Lets the
+    # dashboard show data the moment the page loads.
+    if os.getenv("GREENSHIFT_AUTO_SIMULATE", "1") not in {"0", "false", "no"}:
+        try:
+            interval = float(os.getenv("GREENSHIFT_SIM_INTERVAL_S", "10"))
+        except ValueError:
+            interval = 10.0
+        await simulator.start(interval_s=interval)
+
+    try:
+        yield
+    finally:
+        await simulator.stop()
 
 
 app = FastAPI(title="GreenShift", lifespan=lifespan)
@@ -116,3 +139,41 @@ async def sustainability_region(region: str) -> SustainabilityRegionState:
     if state is None:
         raise HTTPException(status_code=404, detail=f"unknown region: {region}")
     return state
+
+
+# ---------------------------------------------------------------------------
+# Simulation endpoints — drive the side-by-side baseline vs GreenShift demo.
+# The simulator runs both schedulers on the same synthesized jobs so the
+# dashboard can render two cumulative-carbon timelines diverging in real
+# time. /simulation/insights also runs the LLM agent over recent pairs.
+# ---------------------------------------------------------------------------
+
+
+@app.get("/simulation/state")
+async def simulation_state() -> dict:
+    return simulator.state()
+
+
+@app.post("/simulation/start")
+async def simulation_start(interval_s: float | None = None) -> dict:
+    return await simulator.start(interval_s=interval_s)
+
+
+@app.post("/simulation/stop")
+async def simulation_stop() -> dict:
+    return await simulator.stop()
+
+
+@app.get("/simulation/pairs")
+async def simulation_pairs(
+    hours: int = Query(6, ge=1, le=72),
+    limit: int = Query(50, ge=1, le=500),
+) -> dict:
+    """Aggregates + paired decisions, no LLM call (fast for live polling)."""
+    return await insights.pairs_only(hours=hours, limit=limit)
+
+
+@app.get("/simulation/insights")
+async def simulation_insights(hours: int = Query(6, ge=1, le=72)) -> dict:
+    """Full insights snapshot including the LLM-generated narration."""
+    return await insights.snapshot(hours=hours)

@@ -193,7 +193,7 @@ def _parse_json_text(text: str) -> dict | None:
 # --- providers --------------------------------------------------------------
 
 
-async def _try_gemini(user_payload: str) -> dict | None:
+async def _try_gemini(user_payload: str, system_prompt: str = SYSTEM_PROMPT) -> dict | None:
     api_key = os.getenv("GEMINI_API_KEY")
     if not api_key:
         return None
@@ -206,7 +206,7 @@ async def _try_gemini(user_payload: str) -> dict | None:
         model_name = os.getenv("GEMINI_MODEL", "gemini-2.5-flash-lite")
         genai.configure(api_key=api_key)
         model = genai.GenerativeModel(
-            model_name, system_instruction=SYSTEM_PROMPT
+            model_name, system_instruction=system_prompt
         )
         response = await model.generate_content_async(
             user_payload,
@@ -219,7 +219,7 @@ async def _try_gemini(user_payload: str) -> dict | None:
         return None
 
 
-async def _try_groq(user_payload: str) -> dict | None:
+async def _try_groq(user_payload: str, system_prompt: str = SYSTEM_PROMPT) -> dict | None:
     api_key = os.getenv("GROQ_API_KEY")
     if not api_key:
         return None
@@ -229,10 +229,11 @@ async def _try_groq(user_payload: str) -> dict | None:
         base_url="https://api.groq.com/openai/v1",
         model=os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile"),
         user_payload=user_payload,
+        system_prompt=system_prompt,
     )
 
 
-async def _try_cerebras(user_payload: str) -> dict | None:
+async def _try_cerebras(user_payload: str, system_prompt: str = SYSTEM_PROMPT) -> dict | None:
     api_key = os.getenv("CEREBRAS_API_KEY")
     if not api_key:
         return None
@@ -242,10 +243,11 @@ async def _try_cerebras(user_payload: str) -> dict | None:
         base_url="https://api.cerebras.ai/v1",
         model=os.getenv("CEREBRAS_MODEL", "llama3.1-70b"),
         user_payload=user_payload,
+        system_prompt=system_prompt,
     )
 
 
-async def _try_mistral(user_payload: str) -> dict | None:
+async def _try_mistral(user_payload: str, system_prompt: str = SYSTEM_PROMPT) -> dict | None:
     api_key = os.getenv("MISTRAL_API_KEY")
     if not api_key:
         return None
@@ -260,7 +262,7 @@ async def _try_mistral(user_payload: str) -> dict | None:
         resp = await client.chat.complete_async(
             model=model_name,
             messages=[
-                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_payload},
             ],
             response_format={"type": "json_object"},
@@ -281,7 +283,7 @@ async def _try_mistral(user_payload: str) -> dict | None:
         return None
 
 
-async def _try_openrouter(user_payload: str) -> dict | None:
+async def _try_openrouter(user_payload: str, system_prompt: str = SYSTEM_PROMPT) -> dict | None:
     api_key = os.getenv("OPENROUTER_API_KEY")
     if not api_key:
         return None
@@ -293,10 +295,11 @@ async def _try_openrouter(user_payload: str) -> dict | None:
             "OPENROUTER_MODEL", "meta-llama/llama-3.3-70b-instruct:free"
         ),
         user_payload=user_payload,
+        system_prompt=system_prompt,
     )
 
 
-async def _try_cloudflare(user_payload: str) -> dict | None:
+async def _try_cloudflare(user_payload: str, system_prompt: str = SYSTEM_PROMPT) -> dict | None:
     token = os.getenv("CLOUDFLARE_AI_TOKEN")
     account = os.getenv("CLOUDFLARE_ACCOUNT_ID")
     if not token or not account:
@@ -317,7 +320,7 @@ async def _try_cloudflare(user_payload: str) -> dict | None:
         )
         body = {
             "messages": [
-                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_payload},
             ]
         }
@@ -336,7 +339,7 @@ async def _try_cloudflare(user_payload: str) -> dict | None:
         return None
 
 
-async def _try_cohere(user_payload: str) -> dict | None:
+async def _try_cohere(user_payload: str, system_prompt: str = SYSTEM_PROMPT) -> dict | None:
     api_key = os.getenv("COHERE_API_KEY")
     if not api_key:
         return None
@@ -351,7 +354,7 @@ async def _try_cohere(user_payload: str) -> dict | None:
         resp = await client.chat(
             model=model_name,
             messages=[
-                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_payload},
             ],
             response_format={"type": "json_object"},
@@ -375,7 +378,7 @@ async def _try_cohere(user_payload: str) -> dict | None:
         return None
 
 
-async def _try_openai(user_payload: str) -> dict | None:
+async def _try_openai(user_payload: str, system_prompt: str = SYSTEM_PROMPT) -> dict | None:
     api_key = os.getenv("OPENAI_API_KEY")
     if not api_key:
         return None
@@ -385,6 +388,7 @@ async def _try_openai(user_payload: str) -> dict | None:
         base_url=None,
         model=os.getenv("OPENAI_MODEL", "gpt-4o-mini"),
         user_payload=user_payload,
+        system_prompt=system_prompt,
     )
 
 
@@ -395,6 +399,7 @@ async def _openai_compatible(
     base_url: str | None,
     model: str,
     user_payload: str,
+    system_prompt: str = SYSTEM_PROMPT,
 ) -> dict | None:
     """Shared implementation for any OpenAI-compatible chat endpoint."""
     try:
@@ -411,7 +416,7 @@ async def _openai_compatible(
             model=model,
             response_format={"type": "json_object"},
             messages=[
-                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_payload},
             ],
         )
@@ -515,3 +520,26 @@ async def explain(
         return validated
 
     return _template_explanation(best, trace)
+
+
+async def complete_json(
+    system_prompt: str, user_payload: str
+) -> tuple[dict, str] | None:
+    """Generic JSON completion that walks the provider chain.
+
+    Returns ``(data, provider_name)`` from the first provider that returns
+    parseable JSON, or ``None`` if every provider fails. Used by callers
+    (e.g. ``api.insights``) that need an LLM response with a custom system
+    prompt — ``explain`` reserves the chain for the decision-explanation
+    schema, this is the catch-all entrypoint for everything else.
+    """
+    for name, fn in _PROVIDERS:
+        try:
+            data = await fn(user_payload, system_prompt)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("%s provider raised unexpectedly: %s", name, exc)
+            continue
+        if isinstance(data, dict):
+            log.info("complete_json served by %s", name)
+            return data, name
+    return None
