@@ -10,14 +10,17 @@ from contextlib import asynccontextmanager
 from datetime import datetime
 
 from fastapi import FastAPI, HTTPException, Query
+from pydantic import BaseModel, Field
 
 from api import (
+    agent_planner,
     budget,
     decisions,
     insights,
     live,
     load,
     orchestrator,
+    sandbox,
     simulator,
     sustainability,
 )
@@ -177,3 +180,124 @@ async def simulation_pairs(
 async def simulation_insights(hours: int = Query(6, ge=1, le=72)) -> dict:
     """Full insights snapshot including the LLM-generated narration."""
     return await insights.snapshot(hours=hours)
+
+
+# ---------------------------------------------------------------------------
+# Agent planner — sandboxed, no production effect.
+#
+# Hands a batch of jobs to an LLM with read-only tools (list_zones, forecast,
+# what_would_optimizer_do, score_plan) and asks it to propose a placement.
+# The agent's plan is then re-scored with the same ``optimizer.score_slot``
+# the production path uses, so the optimizer-vs-agent comparison is honest:
+# both lanes see the same hydrated candidates, both use the same scorer,
+# only the policy differs. Nothing here writes to the decisions log, the
+# budget ledger, or the load fleet — the endpoint is for evaluation only.
+# ---------------------------------------------------------------------------
+
+
+class AgentPlanRequest(BaseModel):
+    jobs: list[JobManifest] = Field(..., min_length=1, max_length=20)
+
+
+class AgentPlanLane(BaseModel):
+    total_g: float
+    naive_total_g: float
+    per_job: list[dict]
+    unassigned: list[str] = Field(default_factory=list)
+    errors: list[str] = Field(default_factory=list)
+
+
+class AgentLaneMeta(AgentPlanLane):
+    status: str
+    iterations: int
+    provider: str | None = None
+    rationale: str = ""
+
+
+class AgentPlanResponse(BaseModel):
+    world: dict
+    optimizer: AgentPlanLane
+    agent: AgentLaneMeta
+    comparison: dict
+    tool_calls: list[dict] | None = None
+
+
+@app.post("/agent/plan", response_model=AgentPlanResponse)
+async def agent_plan(
+    request: AgentPlanRequest,
+    include_trace: bool = Query(False, description="Include the agent's full tool-call transcript."),
+) -> AgentPlanResponse:
+    try:
+        world = await sandbox.build_world(request.jobs)
+    except (RuntimeError, ValueError) as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+
+    optimizer_lane = sandbox.optimizer_plan(world)
+    agent_run = await agent_planner.plan(world)
+    agent_score = sandbox.score_plan(world, agent_run["assignments"])
+
+    opt_total = optimizer_lane["total_g"]
+    agent_total = agent_score["total_g"]
+    # Only attribute savings if the agent assigned every job AND every entry
+    # scored cleanly. Partial plans (unassigned), validation errors, and
+    # per-job deadline / region / unknown-slot errors all disqualify the
+    # comparison — otherwise an agent could "win" by intentionally producing
+    # malformed entries that score 0 g.
+    per_job_errors = [e for e in agent_score["per_job"] if e.get("error")]
+    fully_assigned = (
+        not agent_score["unassigned"]
+        and not agent_score["errors"]
+        and not per_job_errors
+    )
+    if fully_assigned and opt_total > 0:
+        savings_g = opt_total - agent_total
+        savings_pct = (savings_g / opt_total) * 100.0
+    else:
+        savings_g = 0.0
+        savings_pct = 0.0
+
+    if not fully_assigned:
+        if per_job_errors:
+            disqualifier = f"per-job errors: {len(per_job_errors)}"
+        elif agent_score["unassigned"]:
+            disqualifier = f"unassigned jobs: {len(agent_score['unassigned'])}"
+        elif agent_score["errors"]:
+            disqualifier = f"validation errors: {len(agent_score['errors'])}"
+        else:
+            disqualifier = "incomplete plan"
+    else:
+        disqualifier = ""
+
+    comparison = {
+        "fully_assigned": fully_assigned,
+        "disqualifier": disqualifier,
+        "savings_g": round(savings_g, 1),
+        "savings_pct": round(savings_pct, 2),
+        "winner": (
+            "agent" if fully_assigned and savings_g > 0
+            else "optimizer" if fully_assigned and savings_g < 0
+            else "tie" if fully_assigned
+            else f"optimizer ({disqualifier})"
+        ),
+    }
+
+    return AgentPlanResponse(
+        world={
+            "regions": sandbox.list_zones(world),
+            "slots": len(world.slots),
+            "hydrate_ms": round(world.hydrate_ms, 1),
+            "adapter_count": world.adapter_count,
+            "now_floor": world.now_floor.isoformat(),
+            "max_deadline": world.max_deadline.isoformat(),
+        },
+        optimizer=AgentPlanLane(**optimizer_lane),
+        agent=AgentLaneMeta(
+            status=agent_run["status"],
+            iterations=agent_run["iterations"],
+            provider=agent_run["provider"],
+            rationale=agent_run["rationale"],
+            **agent_score,
+        ),
+        comparison=comparison,
+        tool_calls=agent_run["tool_calls"] if include_trace else None,
+    )

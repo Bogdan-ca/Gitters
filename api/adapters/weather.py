@@ -89,8 +89,20 @@ class OpenMeteoAdapter:
             cloud = hourly.get("cloud_cover", []) or []
             wind_ms = float(wind[idx]) if idx < len(wind) and wind[idx] is not None else None
             cloud_pct = float(cloud[idx]) if idx < len(cloud) and cloud[idx] is not None else None
-            s.wind_speed_ms = wind_ms
-            s.cloud_cover_pct = cloud_pct
+            filled = False
+            if wind_ms is not None:
+                s.wind_speed_ms = wind_ms
+                filled = True
+            if cloud_pct is not None:
+                s.cloud_cover_pct = cloud_pct
+                filled = True
             hour_utc = (s.start_time.astimezone(timezone.utc) if s.start_time.tzinfo else s.start_time).hour
-            s.weather_narrative = _narrate(wind_ms, cloud_pct, hour_utc)
+            narrative = _narrate(wind_ms, cloud_pct, hour_utc)
+            # Only overwrite an existing narrative when we actually have one
+            # to write — otherwise we'd wipe whatever the mock baseline
+            # populated for this slot.
+            if narrative:
+                s.weather_narrative = narrative
+            if filled:
+                s.weather_source = "open_meteo"
         return slots

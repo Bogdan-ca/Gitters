@@ -11,12 +11,13 @@ unified ``CandidateSlot`` — that's the whole point of the integration spec.
 from __future__ import annotations
 
 import logging
+import os
 import time
 from datetime import datetime, timedelta, timezone
 
 from api import budget, decisions, load, optimizer, overhead
 from api.adapters import all_adapters
-from api.agent import explain
+from api.agent import _template_explanation, explain
 from api.budget import BudgetRefusal
 from api.contracts import (
     CandidateSlot,
@@ -91,6 +92,7 @@ def _refusal_decision(job: JobManifest, refusal: BudgetRefusal) -> Decision:
     return Decision(
         job_id=job.job_id,
         region=None,
+        source_region=job.source_region,
         start_time=None,
         components=CarbonComponents(
             execution_carbon_g=0.0,
@@ -134,18 +136,33 @@ async def run(job: JobManifest) -> Decision:
     # it just picked. Skip the explanation call to keep the comparison
     # honest, and so the overhead trace correctly attributes 0 LLM cost
     # to the baseline pipeline.
-    skip_llm = job.mode == "baseline"
-    if skip_llm:
+    #
+    # Per-job LLM narration is OFF by default to keep API spend down — the
+    # simulator fires a job pair every ~10s, so leaving it on burns hundreds
+    # of provider calls per hour for prose nobody reads. The bigger insights
+    # agent (`/simulation/insights`) still uses the LLM. Set
+    # ``GREENSHIFT_LLM_EXPLAIN=1`` to re-enable per-job explanations.
+    use_llm = (
+        job.mode != "baseline"
+        and os.getenv("GREENSHIFT_LLM_EXPLAIN", "0") in {"1", "true", "yes"}
+    )
+    skip_llm = not use_llm
+    if job.mode == "baseline":
         explanation = (
             f"{best.slot.region} selected by carbon-blind {job.scheduler_strategy} "
             f"LB. Total {best.total_g:.0f} gCO2 (scored honestly for comparison)."
         )
         rejected = []
         timings["explain_ms"] = 0.0
-    else:
+    elif use_llm:
         t = time.perf_counter()
         explanation, rejected = await explain(job, best, trace)
         timings["explain_ms"] = (time.perf_counter() - t) * 1000.0
+    else:
+        # Templated narration — deterministic, zero API cost. Same phrasing
+        # the LLM fallback would produce when every provider missed.
+        explanation, rejected = _template_explanation(best, trace)
+        timings["explain_ms"] = 0.0
 
     naive_estimate_g = max(r.naive_g for r in trace)
     honest_savings_g = naive_estimate_g - best.total_g
@@ -162,6 +179,7 @@ async def run(job: JobManifest) -> Decision:
     decision = Decision(
         job_id=job.job_id,
         region=best.slot.region,
+        source_region=job.source_region,
         start_time=best.slot.start_time,
         components=CarbonComponents(
             execution_carbon_g=best.execution_g,

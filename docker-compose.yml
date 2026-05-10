@@ -18,6 +18,10 @@
 #                     `docker compose --profile prewarm up prewarm`
 #   * `simulator`   — load-balancer demo posting jobs into the API.
 #                     `docker compose --profile simulator up simulator`
+#   * `benchmark`   — runs scripts/run_benchmark.py against the API and writes
+#                     benchmarks/results.csv into a shared volume the dashboard
+#                     reads to render the carbon-waterfall tab with real data.
+#                     `docker compose --profile benchmark up benchmark`
 #
 # The image is built once (by the api service) and reused everywhere via the
 # shared `greenshift:latest` tag; later services just pull that local image.
@@ -86,7 +90,12 @@ services:
       - "8501:8501"
     volumes:
       - greenshift-data:/data
-      - ./benchmarks:/app/benchmarks
+      # Shared benchmark output so the carbon-waterfall tab can render the
+      # CSV the `benchmark` profile writes. Mounted read-only here — only
+      # the benchmark service writes.
+      - benchmarks-data:/app/benchmarks:ro
+      # Bind-mount dashboard/ so editing app.py on the host is picked up
+      # by Streamlit's auto-reload without a container rebuild.
       - ./dashboard:/app/dashboard
     restart: unless-stopped
 
@@ -103,6 +112,34 @@ services:
     command: ["python", "scripts/prewarm_cache.py"]
     volumes:
       - greenshift-data:/data
+    restart: "no"
+
+  # Carbon-waterfall benchmark runner. Posts a deterministic batch of jobs
+  # into the API in both naive + honest modes, writes results.csv into the
+  # host-side ./benchmarks/ directory that the dashboard bind-mounts. One-shot:
+  # `docker compose --profile benchmark up benchmark`. Tweak the job count via
+  # `BENCH_N` (default 30). Re-runs overwrite the CSV.
+  benchmark:
+    <<: [*greenshift-image, *greenshift-env]
+    container_name: greenshift-benchmark
+    profiles: ["benchmark"]
+    depends_on:
+      api:
+        condition: service_healthy
+    environment:
+      GREENSHIFT_API: http://api:8000
+      BENCH_N: "30"
+    command:
+      - sh
+      - -c
+      - >-
+        python scripts/run_benchmark.py
+        --api "$$GREENSHIFT_API"
+        --n "$$BENCH_N"
+        --out /app/benchmarks/results.csv
+    volumes:
+      - greenshift-data:/data
+      - ./benchmarks:/app/benchmarks
     restart: "no"
 
   # Load-balancer simulator. Lives in the `simulator` profile so a vanilla
@@ -138,3 +175,4 @@ services:
 
 volumes:
   greenshift-data:
+  benchmarks-data:

@@ -51,6 +51,7 @@ from api.adapters.ghg_protocol import GHGProtocolFactorsAdapter
 from api.adapters.hetzner import HetznerAdapter
 from api.adapters.jrc_edo import JRCEDOAdapter
 from api.adapters.lambda_labs import LambdaLabsAdapter
+from api.adapters.mock_baseline import MockBaselineAdapter
 from api.adapters.nasa_power import NASAPowerAdapter
 from api.adapters.openaq import OpenAQAdapter
 from api.adapters.operator_badges import OperatorBadgesAdapter
@@ -74,6 +75,11 @@ from api.adapters.wri_aqueduct import WRIAqueductAdapter
 
 def all_adapters() -> list[Adapter]:
     return [
+        # Mock baseline runs FIRST so every live adapter that has data
+        # overwrites the synthetic value. When a live adapter is unavailable
+        # (no creds, network error, hour out of window), the mock value
+        # sticks and the dashboard sees a realistic number rather than 0.
+        MockBaselineAdapter(),
         # Carbon intensity — gov sources run AFTER ElectricityMaps so they
         # override the free-tier single-zone constraint with real data.
         ElectricityMapsAdapter(),

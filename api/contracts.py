@@ -97,6 +97,10 @@ class Decision(BaseModel):
     # Optional overhead trace. None on refusals where the orchestrator
     # short-circuited before the full pipeline ran.
     overhead: DecisionOverhead | None = None
+    # Job's origin region — preserved so the dashboard can draw a
+    # source→placement arc per scheduler. Optional for backward compat
+    # with audit rows written before this field existed.
+    source_region: str | None = None
 
 
 class BudgetStatus(BaseModel):

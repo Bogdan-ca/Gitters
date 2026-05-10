@@ -86,7 +86,10 @@ def test_negative_price_mode_prefers_negative_price_slot():
     ]
     best, _ = optimize(slots, job)
     assert best.slot.region == "ES"
-    assert best.execution_g == 0.0
+    # Renewable / negative-price discount is disabled (post-audit, no
+    # double-counting). Cross-region delivery inflates kWh by 7%
+    # (transmission loss). 10 * 1.07 * 200 = 2140 g.
+    assert best.execution_g == 2140.0
     assert best.negative_price_active is True
 
 
@@ -98,7 +101,12 @@ def test_negative_price_mode_falls_back_when_no_negative_slots():
     assert best.slot.region == "FR"  # FR is cleanest
 
 
-def test_honest_mode_zeroes_execution_for_negative_price_slot():
+def test_honest_mode_negative_price_no_longer_discounts():
+    """Post-audit: discount disabled, intensity competes alone.
+
+    Same-region slot pays no transmission loss / transfer / cold-start —
+    only the raw 10 kWh × 200 g/kWh = 2000 g.
+    """
     job = make_job(mode="honest", source_region="ES",
                    allowed_regions=["ES"])
     base = datetime(2026, 5, 9, 12, 0, tzinfo=timezone.utc)
@@ -108,11 +116,12 @@ def test_honest_mode_zeroes_execution_for_negative_price_slot():
                       day_ahead_price_eur_per_mwh=-18.0),
     ]
     best, _ = optimize(slots, job)
-    assert best.execution_g == 0.0
-    assert best.total_g == 0.0  # same-region, no transfer / coldstart either
+    assert best.execution_g == 2000.0
+    assert best.total_g == 2000.0
 
 
-def test_renewable_share_heuristic_discounts_execution():
+def test_renewable_share_heuristic_no_longer_discounts():
+    """Post-audit: high-renewable share no longer triggers a 15% discount."""
     job = make_job(mode="honest", source_region="DE",
                    allowed_regions=["DE"], estimated_kwh=10.0, data_size_gb=0.0)
     base = datetime(2026, 5, 9, 12, 0, tzinfo=timezone.utc)
@@ -121,7 +130,31 @@ def test_renewable_share_heuristic_discounts_execution():
         wind_mw=600.0, solar_mw=200.0, total_generation_mw=1000.0,  # 80% renewable
     )
     best, _ = optimize([slot], job)
-    # Without the discount: 10 kWh * 200 g/kWh = 2000 g.
-    # With the 0.3 discount: 600 g.
-    assert best.execution_g == 600.0
+    assert best.execution_g == 2000.0
     assert best.curtailment_active is True
+
+
+def test_cross_region_pays_transmission_loss_and_fixed_overhead():
+    """Cross-region migration inflates kWh 7% and pays a fixed envelope.
+
+    Job: 10 kWh, 20 GB payload, source=DE, picked=FR.
+    FR intensity 80 g/kWh, low-fossil → no marginal blend, no discount.
+      execution = 10 * 1.07 * 80 = 856 g    (transmission loss)
+      transfer  = 20 * 0.50 * 80 = 800 g    (end-to-end network)
+      coldstart = (0.12 + 0.15) * 80 = 21.6 g  (image pull + fixed envelope)
+      total     = 1677.6 g
+    """
+    job = make_job(mode="honest", source_region="DE",
+                   allowed_regions=["DE", "FR"],
+                   estimated_kwh=10.0, data_size_gb=20.0)
+    base = datetime(2026, 5, 9, 12, 0, tzinfo=timezone.utc)
+    fr = CandidateSlot(region="FR", start_time=base, intensity_g_per_kwh=80.0,
+                       fossil_pct=10.0)
+    de = CandidateSlot(region="DE", start_time=base, intensity_g_per_kwh=400.0,
+                       fossil_pct=50.0)
+    best, _ = optimize([fr, de], job)
+    assert best.slot.region == "FR"
+    assert round(best.execution_g, 2) == 856.00
+    assert round(best.transfer_g, 2) == 800.00
+    assert round(best.coldstart_g, 2) == 21.60
+    assert round(best.total_g, 2) == 1677.60
