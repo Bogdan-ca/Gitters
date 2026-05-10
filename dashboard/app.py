@@ -1484,6 +1484,18 @@ problems = [
     k for k, s in fut_state.items()
     if (not s["ok"]) or _STALENESS.get(k) or (s["duration"] and s["duration"] > 2.0)
 ]
+# Persist Dismiss across reruns: any button click in Streamlit triggers
+# a full script rerun, so the previous version showed the diagnostics
+# again immediately after dismiss. Store a fingerprint of the dismissed
+# problem set; only re-show diagnostics when the failing endpoints
+# actually change.
+problems_fingerprint = ",".join(sorted(problems))
+dismissed_fp = st.session_state.get("diag_dismissed_fp")
+if problems and dismissed_fp == problems_fingerprint:
+    problems = []  # user already dismissed this exact failure set
+elif problems:
+    # New / different problem set — clear any prior dismissal so it shows.
+    st.session_state.pop("diag_dismissed_fp", None)
 if problems:
     diag_rows = []
     for k in fetch_specs:
@@ -1531,7 +1543,8 @@ if problems:
             pass
         st.rerun()
     if cols[1].button("Dismiss", key="dismiss_diag"):
-        progress_slot.empty()
+        st.session_state["diag_dismissed_fp"] = problems_fingerprint
+        st.rerun()
 else:
     bar.progress(1.0, text=f"Up to date · refreshed in {t_refresh_total:.1f}s")
     _time.sleep(0.25)
@@ -2896,8 +2909,23 @@ with tab_grid:
         cleanest = min(regions, key=lambda r: r["intensity_g_per_kwh"])
         dirtiest = max(regions, key=lambda r: r["intensity_g_per_kwh"])
         avg_intensity = sum(r["intensity_g_per_kwh"] for r in regions) / len(regions)
+        # The previous "Curtailment opportunities" KPI counted regions with
+        # is_negative_price / is_low_price (sub-€5 threshold). Both are
+        # almost always 0 in normal EU operation, so the KPI was structurally
+        # dead. Count opportunity-relevant signals at thresholds that
+        # actually fire: clean grids (the targets GreenShift routes to)
+        # and cheap-power hours (anything notably below the fleet mean).
+        CLEAN_INTENSITY_THRESHOLD = 100      # g/kWh — typical "clean grid" line
+        CHEAP_PRICE_THRESHOLD = 30           # €/MWh — meaningfully below avg
+        clean_zones = sum(
+            1 for r in regions
+            if (r.get("intensity_g_per_kwh") or 1e9) < CLEAN_INTENSITY_THRESHOLD
+        )
+        cheap_zones = sum(
+            1 for r in regions
+            if (r.get("day_ahead_price_eur_per_mwh") or 1e9) < CHEAP_PRICE_THRESHOLD
+        )
         negative_price_count = sum(1 for r in regions if r.get("is_negative_price"))
-        low_price_count = sum(1 for r in regions if r.get("is_low_price"))
         # Use ``safe`` per-region so a single zone with a missing
         # renewable_share_pct doesn't drag the fleet average down to a
         # misleading number.  Same idea for fleet utilisation.
@@ -2922,9 +2950,9 @@ with tab_grid:
                     <div class="gs-kpi-sub">renewable share · {renewable_avg:.0f}%</div>
                 </div>
                 <div class="gs-kpi is-cool">
-                    <div class="gs-kpi-label">Curtailment opportunities</div>
-                    <div class="gs-kpi-value">{negative_price_count}<span class="gs-kpi-unit">neg / {low_price_count} low</span></div>
-                    <div class="gs-kpi-sub">zones with negative or sub-€10 prices</div>
+                    <div class="gs-kpi-label">Carbon-aware opportunities</div>
+                    <div class="gs-kpi-value">{clean_zones}<span class="gs-kpi-unit">clean / {cheap_zones} cheap</span></div>
+                    <div class="gs-kpi-sub">&lt;100 gCO₂/kWh · &lt;€30/MWh · {negative_price_count} neg-price</div>
                 </div>
                 <div class="gs-kpi is-alert">
                     <div class="gs-kpi-label">Dirtiest zone now</div>
