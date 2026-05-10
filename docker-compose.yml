@@ -87,6 +87,8 @@ services:
       - "8501:8501"
     volumes:
       - greenshift-data:/data
+      - ./benchmarks:/app/benchmarks
+      - ./dashboard:/app/dashboard
     restart: unless-stopped
 
   # Benchmark runner. Submits N synthetic jobs (naive + honest) and writes
