@@ -5,9 +5,18 @@ serializes Decision / BudgetStatus responses. No business logic here.
 """
 from __future__ import annotations
 
+import logging
 import os
 from contextlib import asynccontextmanager
 from datetime import datetime
+
+# Adapter loggers default to WARNING — every silent-skip-on-failure prints a
+# warning per region per pair. On HF Spaces this floods the build/run logs
+# (climate_trace 404, open-meteo 429, ember CSV-as-HTML, …). The adapters
+# always silent-skip, so the warnings are not actionable at runtime —
+# bump them to ERROR by default, opt back in via env if debugging.
+_adapter_log_level = os.getenv("GREENSHIFT_ADAPTER_LOG_LEVEL", "ERROR").upper()
+logging.getLogger("greenshift.adapter").setLevel(_adapter_log_level)
 
 from fastapi import FastAPI, HTTPException, Query
 from pydantic import BaseModel, Field

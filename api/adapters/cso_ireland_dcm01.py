@@ -157,6 +157,19 @@ async def _get_latest_pct() -> float:
 
     try:
         pct = await _fetch_latest_pct()
+    except httpx.HTTPStatusError as exc:
+        # CSO's PxStat URL has been moved before; once we see a 4xx the
+        # whole endpoint is dead for this process. Cache the fallback
+        # under the long TTL so we stop retrying.
+        if 400 <= exc.response.status_code < 500:
+            log.warning(
+                "cso_ireland_dcm01 disabled (%s on %s) — using fallback",
+                exc.response.status_code, exc.request.url,
+            )
+            pct = None
+        else:
+            log.warning("cso_ireland_dcm01 fetch failed: %s", exc)
+            pct = None
     except Exception as exc:
         log.warning("cso_ireland_dcm01 fetch failed: %s", exc)
         pct = None

@@ -63,16 +63,39 @@ def _slot_lookup_key(start_time: datetime) -> str:
 class OpenMeteoAdapter:
     name = "open_meteo"
 
+    # Process-wide kill switch. Open-Meteo's free tier rate-limits to ~10k
+    # calls/day; the boot-time seed (60 pairs × ~20 regions) blows through
+    # the per-minute cap and every subsequent call returns 429. Once we
+    # see one we stop trying for the rest of the process so the seed
+    # finishes in seconds instead of minutes of useless retries.
+    _disabled: bool = False
+
     def __init__(self, regions_map: dict[str, dict] | None = None) -> None:
         self.regions = regions_map or regions()
 
     async def hydrate(self, slots: list[CandidateSlot]) -> list[CandidateSlot]:
+        if OpenMeteoAdapter._disabled:
+            return slots
+
         zones = {s.region for s in slots if s.region in self.regions}
         forecasts: dict[str, dict[str, Any]] = {}
         for region in zones:
             cfg = self.regions[region]
             try:
                 forecasts[region] = await _get_forecast(region, cfg["lat"], cfg["lng"])
+            except httpx.HTTPStatusError as exc:
+                # 429 / 4xx — endpoint is rejecting us, every region will
+                # do the same. Disable the adapter for the rest of the
+                # process and bail.
+                if 400 <= exc.response.status_code < 500:
+                    log.warning(
+                        "open-meteo disabled for this process: %s",
+                        exc.response.status_code,
+                    )
+                    OpenMeteoAdapter._disabled = True
+                    return slots
+                log.warning("open-meteo fetch failed for %s: %s", region, exc)
+                forecasts[region] = {}
             except Exception as exc:
                 log.warning("open-meteo fetch failed for %s: %s", region, exc)
                 forecasts[region] = {}

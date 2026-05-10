@@ -17,11 +17,20 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import logging
+import os
 import sys
 from collections import defaultdict
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+# Mirror api/main.py: silence noisy adapter warnings during the seed.
+# Every adapter silent-skips on failure, so the WARNING-per-region output
+# is not actionable — bump the parent logger to ERROR by default.
+logging.getLogger("greenshift.adapter").setLevel(
+    os.getenv("GREENSHIFT_ADAPTER_LOG_LEVEL", "ERROR").upper()
+)
 
 from api import orchestrator, simulator
 from api.db.connection import connect, init_db
