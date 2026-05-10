@@ -66,6 +66,9 @@ def to_row(job_id: str, mode: str, decision: dict) -> dict:
         "mode": mode,
         "region": decision.get("region"),
         "total_carbon_g": components.get("total_carbon_g"),
+        "execution_carbon_g": components.get("execution_carbon_g"),
+        "transfer_carbon_g": components.get("transfer_carbon_g"),
+        "coldstart_carbon_g": components.get("coldstart_carbon_g"),
         "naive_estimate_g": decision.get("naive_estimate_g"),
         "honest_savings_g": decision.get("honest_savings_g"),
         "curtailment_active": decision.get("curtailment_active"),
@@ -101,6 +104,7 @@ def main() -> int:
 
     df = pd.DataFrame(rows, columns=[
         "job_id", "mode", "region", "total_carbon_g",
+        "execution_carbon_g", "transfer_carbon_g", "coldstart_carbon_g",
         "naive_estimate_g", "honest_savings_g", "curtailment_active",
     ])
     df.to_csv(out_path, index=False)

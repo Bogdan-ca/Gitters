@@ -74,6 +74,7 @@ services:
     environment:
       GREENSHIFT_API: http://api:8000
       GREENSHIFT_DB: /data/greenshift.db
+      GREENSHIFT_BENCH: /data/benchmarks/results.csv
     command:
       - streamlit
       - run
@@ -87,6 +88,25 @@ services:
     volumes:
       - greenshift-data:/data
     restart: unless-stopped
+
+  # Benchmark runner. Submits N synthetic jobs (naive + honest) and writes
+  # results to the shared volume so the dashboard's Waterfall tab has real
+  # numbers. Opt-in via the profile:
+  #   docker compose --profile benchmark run --rm benchmark
+  benchmark:
+    <<: [*greenshift-image, *greenshift-env]
+    container_name: greenshift-benchmark
+    profiles: ["benchmark"]
+    depends_on:
+      api:
+        condition: service_healthy
+    environment:
+      GREENSHIFT_API: http://api:8000
+      GREENSHIFT_BENCH: /data/benchmarks/results.csv
+    command: ["python", "scripts/run_benchmark.py", "--out", "/data/benchmarks/results.csv"]
+    volumes:
+      - greenshift-data:/data
+    restart: "no"
 
   # Cache pre-warmer. Runs the full adapter pipeline once across the next
   # 48h × all regions so the first dashboard load is fast and decisions
