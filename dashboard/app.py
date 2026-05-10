@@ -36,8 +36,42 @@ import streamlit.components.v1 as components
 import sys as _sys
 _sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from _audit_math import pair_waterfall_buckets, bench_waterfall_buckets
-import cache as disk_cache  # noqa: E402  (sibling module; Streamlit run as script)
+# Sibling-module imports. Both ``cache`` and the audit-math helpers live next
+# to this file. We try sibling form first (works when Streamlit runs us as a
+# script), package form second (works whenever PYTHONPATH points at the repo
+# root, as Docker does via ENV PYTHONPATH=/app), then fall through to a
+# direct file-load by absolute path — which works even if neither sys.path
+# trick lands in time, as long as the file is on disk next to ``app.py``.
+def _load_sibling(modname: str):
+    """Import a sibling module by trying every form that could work."""
+    import importlib
+    import importlib.util
+    try:
+        return importlib.import_module(modname)
+    except ModuleNotFoundError:
+        pass
+    try:
+        return importlib.import_module(f"dashboard.{modname}")
+    except ModuleNotFoundError:
+        pass
+    # Last resort: load directly from the file on disk.
+    src = Path(__file__).resolve().parent / f"{modname}.py"
+    if not src.exists():
+        raise ModuleNotFoundError(
+            f"{modname} not found as sibling, dashboard.{modname}, or {src}"
+        )
+    spec = importlib.util.spec_from_file_location(modname, src)
+    if spec is None or spec.loader is None:
+        raise ModuleNotFoundError(f"could not build spec for {src}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_audit_math = _load_sibling("_audit_math")
+pair_waterfall_buckets = _audit_math.pair_waterfall_buckets
+bench_waterfall_buckets = _audit_math.bench_waterfall_buckets
+disk_cache = _load_sibling("cache")
 
 API_URL = os.getenv("GREENSHIFT_API", "http://localhost:8000")
 # Bumped from 4s → 10s after the API switched to parallel adapter

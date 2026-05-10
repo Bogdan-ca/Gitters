@@ -150,9 +150,10 @@ async def test_template_fallback_when_no_keys_set(monkeypatch):
     assert isinstance(explanation, str)
     assert "FR" in explanation
     assert "gCO2" in explanation
-    assert explanation.startswith("Selected ")
-    assert " at " in explanation
-    assert " with total " in explanation
+    # Template format: "{region} selected with {N} gCO2 total (execution …)."
+    assert explanation.startswith("FR selected with ")
+    assert " gCO2 total" in explanation
+    assert "execution" in explanation
     # Up to 3 alternatives — there are 2 in this trace besides ``best``.
     assert len(rejected) == 2
     assert all(isinstance(r, RejectedAlternative) for r in rejected)
@@ -294,7 +295,8 @@ def test_template_fallback_returns_correct_signature():
     assert len(result) == 2
     text, rejected = result
     assert isinstance(text, str)
-    assert text.startswith("Selected ")
+    assert " selected with " in text
+    assert " gCO2 total" in text
     assert isinstance(rejected, list)
     assert len(rejected) <= 3
     assert all(isinstance(r, RejectedAlternative) for r in rejected)
@@ -329,6 +331,6 @@ async def test_template_fallback_used_when_all_providers_return_none(monkeypatch
     for name in _TRY_FUNCS:
         assert mocks[name].call_count == 1, f"{name} should have been called once"
     # And we landed on the deterministic template.
-    assert explanation.startswith("Selected ")
+    assert explanation.startswith("FR selected with ")
     assert "FR" in explanation
     assert len(rejected) == 2
