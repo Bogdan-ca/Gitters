@@ -1542,14 +1542,12 @@ else:
 # MAIN TABS
 # ---------------------------------------------------------------------------
 
-tab_sim, tab_grid, tab_sustain, tab_trace, tab_waterfall, tab_budget = st.tabs(
+tab_sim, tab_grid, tab_sustain, tab_audit = st.tabs(
     [
         "▶ SIMULATION",
         "◐ GRID  STATUS",
         "◉ SUSTAINABILITY",
-        "▣ DECISION  TRACE",
-        "≡ CARBON  WATERFALL",
-        "◇ TEAM  BUDGET",
+        "▣ AUDIT  &  WATERFALL",
     ]
 )
 
@@ -3603,10 +3601,11 @@ with tab_sustain:
 
 
 # ===========================================================================
-# TAB 3: DECISION TRACE
+# TAB 3: AUDIT — decision trace (most-recent run) + carbon waterfall
 # ===========================================================================
 
-with tab_trace:
+with tab_audit:
+    # --- Decision trace ----------------------------------------------------
     st.markdown(
         textwrap.dedent("""
         <div class="gs-section">
@@ -3622,15 +3621,13 @@ with tab_trace:
     decisions = fetch_decisions(limit=1)
     if not decisions:
         st.info(
-            "No decisions yet. POST a job to `/jobs` to populate this tab — "
+            "No decisions yet. POST a job to `/jobs` to populate this view — "
             "see `HOW_TO_USE.md` for an example payload."
         )
     else:
         decision = decisions[0]
         # NB: don't name this `components` — it would shadow the
-        # ``streamlit.components.v1`` module imported at the top of the file
-        # at module scope, breaking ``components.html(...)`` everywhere else
-        # (including the simulation-panel animation).
+        # ``streamlit.components.v1`` module imported at module scope.
         carbon_components = decision.get("components", {}) or {}
 
         col_a, col_b, col_c, col_d = st.columns(4)
@@ -3672,15 +3669,10 @@ with tab_trace:
             )
             st.dataframe(pd.DataFrame(rejected), use_container_width=True, hide_index=True)
 
-
-# ===========================================================================
-# TAB 3: WATERFALL
-# ===========================================================================
-
-with tab_waterfall:
+    # --- Carbon waterfall --------------------------------------------------
     st.markdown(
         textwrap.dedent("""
-        <div class="gs-section">
+        <div class="gs-section" style="margin-top: 2.4rem;">
             <div>
                 <div class="gs-eyebrow">Counterfactual breakdown</div>
                 <h2>Naive vs <em>honest</em> carbon savings</h2>
@@ -3731,62 +3723,3 @@ with tab_waterfall:
         margin={"t": 60, "b": 50, "l": 50, "r": 30},
     )
     st.plotly_chart(fig, use_container_width=True)
-
-
-# ===========================================================================
-# TAB 4: TEAM BUDGET
-# ===========================================================================
-
-with tab_budget:
-    st.markdown(
-        textwrap.dedent("""
-        <div class="gs-section">
-            <div>
-                <div class="gs-eyebrow">Per-team allocation</div>
-                <h2>Carbon <em>budget</em></h2>
-            </div>
-        </div>
-        """).strip(),
-        unsafe_allow_html=True,
-    )
-
-    selected_team = st.selectbox("Team", TEAMS, index=0, label_visibility="collapsed")
-    budget = fetch_budget(selected_team)
-
-    if budget is None:
-        st.error(
-            f"`/budgets/{selected_team}` is unreachable or unknown. "
-            "Confirm the team is seeded in `budgets`."
-        )
-    else:
-        col_a, col_b, col_c, col_d = st.columns(4)
-        col_a.metric("Allocated (g)", f"{budget.get('allocated_g', 0):,.0f}")
-        col_b.metric("Consumed (g)",  f"{budget.get('consumed_g', 0):,.0f}")
-        col_c.metric("Remaining (g)", f"{budget.get('remaining_g', 0):,.0f}")
-        overrun = budget.get("projected_overrun_pct", 0.0)
-        col_d.metric("Projected overrun", f"{overrun:.1f}%")
-
-        # Burn-down bar (simple HTML)
-        consumed = max(0.0, budget.get("consumed_g", 0))
-        allocated = max(1.0, budget.get("allocated_g", 1))
-        pct = min(100.0, 100.0 * consumed / allocated)
-        bar_color = "var(--acc-clean)" if pct < 70 else (
-            "var(--acc-warn)" if pct < 100 else "var(--acc-alert)"
-        )
-        st.markdown(
-            textwrap.dedent(f"""
-<div style="margin:1rem 0 1.4rem 0;"><div class="gs-eyebrow" style="margin-bottom:0.5rem;">burn-down · {pct:.1f}% consumed</div><div style="height:12px;background:var(--bg-2);border:1px solid var(--line);border-radius:4px;overflow:hidden;"><div style="height:100%;width:{pct:.1f}%;background:{bar_color};box-shadow:0 0 14px {bar_color};"></div></div></div>
-            """).strip(),
-            unsafe_allow_html=True,
-        )
-
-        if overrun > 0:
-            recent = fetch_decisions(team=selected_team, limit=10)
-            refusals = [d for d in recent if d.get("region") is None]
-            if refusals:
-                st.markdown(
-                    '<div class="gs-eyebrow" style="margin: 1.4rem 0 0.5rem 0; '
-                    'color: var(--acc-alert);">latest refusal</div>',
-                    unsafe_allow_html=True,
-                )
-                st.warning(refusals[0].get("explanation", "—"))
