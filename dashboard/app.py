@@ -2114,32 +2114,33 @@ if (REGIONS.length > 0) {
 // `iBase`/`rBase` are realistic 2024-ish averages (Ember, Electricity Maps);
 // `amp`/`phase` shape the intraday wave.
 const REGION_PROFILES = {
-  // nAmp is small for nuclear (firm, base-load — wobbles only on outage
-  // / dispatch curtailment), zero where the country has no nuclear.
-  "DE":     {iBase:380, iAmp:140, rBase:55, rAmp:18, nBase: 6, nAmp:1.0, phase:0.2},
-  "FR":     {iBase: 65, iAmp: 35, rBase:25, rAmp: 6, nBase:65, nAmp:3.5, phase:0.5},
-  "ES":     {iBase:170, iAmp:110, rBase:50, rAmp:22, nBase:19, nAmp:2.0, phase:1.1},
-  "GB":     {iBase:210, iAmp:120, rBase:42, rAmp:18, nBase:14, nAmp:1.6, phase:0.8},
-  "NL":     {iBase:340, iAmp:120, rBase:35, rAmp:18, nBase: 3, nAmp:0.5, phase:0.3},
-  "BE":     {iBase:175, iAmp: 80, rBase:30, rAmp:10, nBase:47, nAmp:2.4, phase:0.6},
-  "IT-NORD":{iBase:300, iAmp:110, rBase:38, rAmp:16, nBase: 0, nAmp:0.0, phase:1.4},
-  "PL":     {iBase:680, iAmp: 80, rBase:20, rAmp: 8, nBase: 0, nAmp:0.0, phase:0.1},
-  "DK1":    {iBase:130, iAmp:130, rBase:75, rAmp:20, nBase: 0, nAmp:0.0, phase:1.6},
-  "NO2":    {iBase: 25, iAmp: 12, rBase:96, rAmp: 3, nBase: 0, nAmp:0.0, phase:0.9},
-  "SE3":    {iBase: 35, iAmp: 18, rBase:88, rAmp: 6, nBase:30, nAmp:2.0, phase:1.0},
-  "FI":     {iBase: 90, iAmp: 55, rBase:60, rAmp:14, nBase:35, nAmp:2.2, phase:1.2},
-  "PT":     {iBase:155, iAmp:120, rBase:55, rAmp:24, nBase: 0, nAmp:0.0, phase:2.0},
-  "RO":     {iBase:280, iAmp:110, rBase:42, rAmp:14, nBase:18, nAmp:1.8, phase:0.7},
-  "AT":     {iBase:115, iAmp: 65, rBase:75, rAmp:12, nBase: 0, nAmp:0.0, phase:0.4},
-  "US-CAL": {iBase:230, iAmp:100, rBase:45, rAmp:24, nBase: 9, nAmp:1.2, phase:1.7},
-  "US-TEX": {iBase:380, iAmp:160, rBase:30, rAmp:16, nBase: 8, nAmp:1.0, phase:0.0},
-  "US-NY":  {iBase:280, iAmp:100, rBase:30, rAmp:10, nBase:25, nAmp:2.0, phase:0.6},
-  "US-MIDA":{iBase:380, iAmp:130, rBase:18, rAmp: 8, nBase:35, nAmp:2.5, phase:1.3},
-  "US-NW":  {iBase: 95, iAmp: 50, rBase:72, rAmp:14, nBase: 4, nAmp:0.8, phase:1.9},
+  // nAmp drives the per-frame nuclear-share wobble. Bigger for nuke-heavy
+  // grids (load-following plants in FR / BE / US-MIDA can shift several
+  // percent over a sim day), zero where the country has no nuclear.
+  "DE":     {iBase:380, iAmp:140, rBase:55, rAmp:18, nBase: 6, nAmp: 3.5, phase:0.2},
+  "FR":     {iBase: 65, iAmp: 35, rBase:25, rAmp: 6, nBase:65, nAmp:10.0, phase:0.5},
+  "ES":     {iBase:170, iAmp:110, rBase:50, rAmp:22, nBase:19, nAmp: 5.5, phase:1.1},
+  "GB":     {iBase:210, iAmp:120, rBase:42, rAmp:18, nBase:14, nAmp: 4.5, phase:0.8},
+  "NL":     {iBase:340, iAmp:120, rBase:35, rAmp:18, nBase: 3, nAmp: 1.5, phase:0.3},
+  "BE":     {iBase:175, iAmp: 80, rBase:30, rAmp:10, nBase:47, nAmp: 7.5, phase:0.6},
+  "IT-NORD":{iBase:300, iAmp:110, rBase:38, rAmp:16, nBase: 0, nAmp: 0.0, phase:1.4},
+  "PL":     {iBase:680, iAmp: 80, rBase:20, rAmp: 8, nBase: 0, nAmp: 0.0, phase:0.1},
+  "DK1":    {iBase:130, iAmp:130, rBase:75, rAmp:20, nBase: 0, nAmp: 0.0, phase:1.6},
+  "NO2":    {iBase: 25, iAmp: 12, rBase:96, rAmp: 3, nBase: 0, nAmp: 0.0, phase:0.9},
+  "SE3":    {iBase: 35, iAmp: 18, rBase:88, rAmp: 6, nBase:30, nAmp: 5.5, phase:1.0},
+  "FI":     {iBase: 90, iAmp: 55, rBase:60, rAmp:14, nBase:35, nAmp: 6.0, phase:1.2},
+  "PT":     {iBase:155, iAmp:120, rBase:55, rAmp:24, nBase: 0, nAmp: 0.0, phase:2.0},
+  "RO":     {iBase:280, iAmp:110, rBase:42, rAmp:14, nBase:18, nAmp: 4.5, phase:0.7},
+  "AT":     {iBase:115, iAmp: 65, rBase:75, rAmp:12, nBase: 0, nAmp: 0.0, phase:0.4},
+  "US-CAL": {iBase:230, iAmp:100, rBase:45, rAmp:24, nBase: 9, nAmp: 3.5, phase:1.7},
+  "US-TEX": {iBase:380, iAmp:160, rBase:30, rAmp:16, nBase: 8, nAmp: 3.0, phase:0.0},
+  "US-NY":  {iBase:280, iAmp:100, rBase:30, rAmp:10, nBase:25, nAmp: 5.5, phase:0.6},
+  "US-MIDA":{iBase:380, iAmp:130, rBase:18, rAmp: 8, nBase:35, nAmp: 7.0, phase:1.3},
+  "US-NW":  {iBase: 95, iAmp: 50, rBase:72, rAmp:14, nBase: 4, nAmp: 2.5, phase:1.9},
 };
 function profileFor(code) {
   return REGION_PROFILES[code] || {iBase:300, iAmp:80, rBase:35, rAmp:10,
-    nBase:10, nAmp:1.0, phase: ((code || "").charCodeAt(0) % 7) * 0.3};
+    nBase:10, nAmp:3.0, phase: ((code || "").charCodeAt(0) % 7) * 0.3};
 }
 
 // Decide whether to use real /live values or simulated profiles. If real
@@ -2192,7 +2193,10 @@ for (const r of REGIONS) {
     //   addI:   intensity gets *bumped* when this region absorbs work.
     //   shedR / addR: same idea for renewable share — receiving regions are
     //   chosen because they're greener, so their effective renew bumps up.
-    shedI: 0, addI: 0, shedR: 0, addR: 0,
+    //   shedN / addN: nuclear nudges — base-load doesn't fully follow but
+    //   dispatch curtailment / load-following kicks in on big swings, so
+    //   we give it a smaller transient than renew.
+    shedI: 0, addI: 0, shedR: 0, addR: 0, shedN: 0, addN: 0,
     dispInt: baseInt, dispRen: baseRen, dispNuke: baseNuke,
     dispFossil: Math.max(0, 100 - baseRen - baseNuke),
   };
@@ -2290,6 +2294,7 @@ function spawnJob() {
     dcByCode[p.src].tintHot = 1.0;
     dcByCode[p.src].shedI  += 35;        // gCO₂/kWh shed
     dcByCode[p.src].shedR  += 4;         // % renew bump from offloading dirty load
+    dcByCode[p.src].shedN  += 1.5;       // small nuke nudge — load-following dispatch
   }
 }
 function projectXY(latlng) {
@@ -2350,18 +2355,21 @@ function tick(now) {
     s.addI     = Math.max(0, s.addI     - dt * 14);
     s.shedR    = Math.max(0, s.shedR    - dt * 2.2);  // %renew per second
     s.addR     = Math.max(0, s.addR     - dt * 1.8);
+    s.shedN    = Math.max(0, s.shedN    - dt * 1.4);  // %nuke per second
+    s.addN     = Math.max(0, s.addN     - dt * 1.2);
 
     const iWave = s.iAmp * Math.sin((simHour / 24) * 2 * Math.PI + s.phase);
     const rWave = s.rAmp * Math.sin((simHour / 24) * 2 * Math.PI + s.phase + 1.7);
-    // Nuclear has its own slower, smaller wobble (firm base load, only
-    // moves on outage / dispatch curtailment) phase-shifted from renew so
-    // they don't track in lockstep.
+    // Nuclear has its own slower, smaller wobble — visibly drifts but
+    // phase-shifted from renew so they don't track in lockstep. Swap
+    // events nudge it via shedN / addN (load-following dispatch).
     const nWave = s.nAmp * Math.sin((simHour / 24) * 2 * Math.PI + s.phase + 3.4);
     // Apply swap deltas: shedI lowers, addI raises; cap renewable in [0,100].
     const dispInt = Math.max(0, s.iBase + iWave - s.shedI + s.addI);
     let dispRen  = Math.max(0, Math.min(100,
                             s.rBase + rWave + s.shedR - s.addR));
-    let dispNuke = Math.max(0, Math.min(100, s.nBase + nWave));
+    let dispNuke = Math.max(0, Math.min(100,
+                            s.nBase + nWave - s.shedN + s.addN));
     let dispFossil = Math.max(0, 100 - dispRen - dispNuke);
     // Renormalise so renew + nuke + fossil = 100 every frame (clamps and
     // independent waves can drift the sum by a percent or two).
@@ -2461,6 +2469,7 @@ function tick(now) {
         ds.halo = 1.0;
         ds.addI += 22;
         ds.addR += 2.5;
+        ds.addN += 1.0;   // small nuke bump on absorbing load
       }
       // "Impact splash" — pop both KPI values when a job lands.
       popStat("s-jobs");
