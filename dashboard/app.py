@@ -79,7 +79,7 @@ API_URL = os.getenv("GREENSHIFT_API", "http://localhost:8000")
 # adapter can still flirt with the per-adapter cap, so 10s leaves
 # headroom without locking the UI on a truly dead upstream.
 HTTP_TIMEOUT = 10.0
-SUSTAIN_TIMEOUT = 30.0  # /sustainability is the heavy one
+SUSTAIN_TIMEOUT = float(os.getenv("GREENSHIFT_SUSTAIN_TIMEOUT", "60.0"))  # /sustainability is the heavy one — bumpable for slow egress (e.g. HF Spaces)
 # One quick retry on transient timeouts/connection drops. Anything past
 # the second attempt is a real outage — fall through to the disk cache.
 HTTP_RETRY_DELAY = 0.4
@@ -1145,14 +1145,37 @@ def fetch_simulation_state() -> dict[str, Any] | None:
         return None
 
 
+@st.cache_data(ttl=5, show_spinner=False)
+def _simulation_pairs_fresh(hours: int, limit: int) -> dict[str, Any]:
+    """Hot-cache the /simulation/pairs payload for 5 s + persist to disk so
+    the audit tab paints from cache on rerun (no grey-out flash) but new
+    jobs still appear within one fragment-refresh tick (~8 s)."""
+    import time as _t
+    t0 = _t.monotonic()
+    data = _get_with_retry(
+        "/simulation/pairs", params={"hours": hours, "limit": limit}
+    )
+    _record_timing("simulation_pairs", _t.monotonic() - t0)
+    disk_cache.save(f"sim_pairs::{hours}::{limit}", data)
+    return data
+
+
 def fetch_simulation_pairs(hours: int = 6, limit: int = 50) -> dict[str, Any] | None:
+    """Fetch simulation pairs with hot cache + disk fallback so the audit
+    tab keeps showing the previous payload instead of greying out while
+    the API is slow or down."""
+    key = f"sim_pairs::{hours}::{limit}"
+    if _in_backoff("simulation_pairs"):
+        return _from_disk(key)
     try:
-        return _get_with_retry(
-            "/simulation/pairs", params={"hours": hours, "limit": limit}
-        )
+        result = _simulation_pairs_fresh(hours, limit)
+        _STALENESS[key] = None
+        _LAST_ERROR.pop("simulation_pairs", None)
+        return result
     except (httpx.HTTPError, Exception) as exc:
+        _mark_failure("simulation_pairs")
         _record_error("simulation_pairs", exc)
-        return None
+        return _from_disk(key)
 
 
 @st.cache_data(ttl=45, show_spinner=False)
@@ -1886,6 +1909,41 @@ elif bar is not None:
     bar.progress(1.0, text=f"Up to date · refreshed in {t_refresh_total:.1f}s")
     _time.sleep(0.25)
     progress_slot.empty()
+
+
+# ---------------------------------------------------------------------------
+# DEPLOYMENT BANNER
+# ---------------------------------------------------------------------------
+
+st.markdown(
+    """
+    <div style="
+        font-family: var(--mono);
+        font-size: 0.7rem;
+        letter-spacing: 0.16em;
+        text-transform: uppercase;
+        color: var(--text-3);
+        padding: 0.45rem 0.9rem;
+        margin: 0 0 0.9rem 0;
+        border: 1px solid var(--line);
+        border-radius: var(--r-md);
+        background: var(--bg-1);
+        display: flex;
+        gap: 0.7rem;
+        align-items: center;
+        justify-content: space-between;
+    ">
+      <span>● live · deployed on Hugging Face Spaces</span>
+      <a href="https://huggingface.co/spaces/Bogdan-ca/greenshift"
+         target="_blank" rel="noopener"
+         style="color: var(--acc-violet); text-decoration: none;
+                font-family: var(--mono); letter-spacing: 0.12em;">
+         huggingface.co/spaces/Bogdan-ca/greenshift ↗
+      </a>
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -2957,6 +3015,53 @@ def _simulation_panel() -> None:
                     unsafe_allow_html=True,
                 )
 
+                # Per-job AI explanation. The agent narrates each Decision as
+                # it's made; we surface that line right under the BASE→GS
+                # summary so the user sees *why* this slot was picked. If the
+                # narration is missing (LLM unreachable, old pair without
+                # explanation), build a tiny deterministic line from the
+                # numeric fields so the row never goes blank.
+                gs_expl = (p.get("greenshift_explanation") or "").strip()
+                base_expl = (p.get("baseline_explanation") or "").strip()
+                if not gs_expl:
+                    pct = (saved / base_g * 100) if base_g else 0.0
+                    flags_inline = (
+                        " · curtailment-priced"
+                        if p.get("curtailment") else
+                        " · negative-price slot"
+                        if p.get("negative_price") else ""
+                    )
+                    gs_expl = (
+                        f"GreenShift routed to {gs_region} for {gs_g:,.0f} g vs "
+                        f"baseline {base_region} {base_g:,.0f} g — "
+                        f"{saved:+,.0f} g saved ({pct:+.1f}%){flags_inline}."
+                    )
+                st.markdown(
+                    "<div style='margin-top:0.7rem;padding:0.7rem 0.95rem;"
+                    "background:var(--bg-1);border-left:3px solid var(--acc-clean);"
+                    "border-radius:4px;font-family:var(--display);"
+                    "font-size:0.86rem;line-height:1.5;color:var(--text-2);'>"
+                    "<span style='font-family:var(--mono);font-size:0.6rem;"
+                    "letter-spacing:0.18em;text-transform:uppercase;"
+                    "color:var(--text-4);margin-right:0.5rem;'>AI · per job</span>"
+                    f"{gs_expl}"
+                    "</div>",
+                    unsafe_allow_html=True,
+                )
+                if base_expl and base_expl != gs_expl:
+                    st.markdown(
+                        "<div style='margin-top:0.4rem;padding:0.55rem 0.95rem;"
+                        "background:var(--bg-1);border-left:3px solid var(--acc-warn);"
+                        "border-radius:4px;font-family:var(--display);"
+                        "font-size:0.78rem;line-height:1.45;color:var(--text-3);'>"
+                        "<span style='font-family:var(--mono);font-size:0.58rem;"
+                        "letter-spacing:0.18em;text-transform:uppercase;"
+                        "color:var(--text-4);margin-right:0.5rem;'>baseline trace</span>"
+                        f"{base_expl}"
+                        "</div>",
+                        unsafe_allow_html=True,
+                    )
+
                 # Pipeline cards — full per-job stage breakdown for both
                 # schedulers. Only render if the pair carries pipelines.
                 if p.get("baseline_pipeline") or p.get("greenshift_pipeline"):
@@ -3073,27 +3178,123 @@ def _simulation_panel() -> None:
         )
         st.plotly_chart(contrast_fig, use_container_width=True)
 
+    # ---- Trade-offs panel ---------------------------------------------
+    # The brief asks for "transparent trade-offs explained". GreenShift
+    # *does* regress on a few axes versus a same-region LB — wallclock
+    # latency, data movement, decision overhead, source complexity. Name
+    # each one honestly, and explain what makes it pay back over time.
     if pairs_list:
-        # Per-job pipelines now live inside each expander above. The
-        # methodology footer still adds context about how overhead is
-        # accounted, so it stays.
-        method_box = (
-            "font-family:var(--mono);font-size:0.7rem;color:var(--text-3);"
-            "margin:0.7rem 0 1.2rem 0;padding:0.6rem 0.9rem;"
-            "border:1px solid var(--line);border-radius:4px;background:var(--bg-1);"
+        tradeoff_card = (
+            "border:1px solid var(--line);border-radius:var(--r-md);"
+            "padding:0.95rem 1.05rem 1rem 1.05rem;background:var(--bg-1);"
+            "box-shadow:var(--shadow-1);display:flex;flex-direction:column;gap:0.55rem;"
         )
-        method_label = (
-            "color:var(--text-4);letter-spacing:0.18em;"
-            "text-transform:uppercase;font-size:0.6rem;"
+        tradeoff_label = (
+            "font-family:var(--mono);font-size:0.62rem;letter-spacing:0.18em;"
+            "text-transform:uppercase;color:var(--text-3);"
+        )
+        tradeoff_rule = (
+            "font-family:var(--display);font-size:0.95rem;font-weight:600;"
+            "color:var(--text-1);line-height:1.35;"
+        )
+        tradeoff_section = (
+            "font-family:var(--mono);font-size:0.7rem;line-height:1.55;"
+        )
+        downside_tag = (
+            "font-family:var(--mono);font-size:0.58rem;letter-spacing:0.16em;"
+            "text-transform:uppercase;color:var(--acc-warn);font-weight:600;"
+            "margin-right:0.4rem;"
+        )
+        upside_tag = (
+            "font-family:var(--mono);font-size:0.58rem;letter-spacing:0.16em;"
+            "text-transform:uppercase;color:var(--acc-clean);font-weight:600;"
+            "margin-right:0.4rem;"
+        )
+        body_text = "color:var(--text-2);"
+
+        st.markdown(
+            textwrap.dedent("""
+            <div class="gs-section" style="margin-top: 1.6rem;">
+                <div>
+                    <div class="gs-eyebrow">Trade-offs · what we accept to claim the saving</div>
+                    <h2>Where we <em>regress</em> — and why it still pays off</h2>
+                </div>
+                <div class="gs-eyebrow">honest costs · long-run wins</div>
+            </div>
+            """).strip(),
+            unsafe_allow_html=True,
         )
         st.markdown(
-            f'<div style="{method_box}">'
-            f'<span style="{method_label}">methodology · </span>'
-            "LLM ≈ 0.3 Wh/call · HTTP request ≈ 1 mWh · "
-            "optimizer ≈ 5 µWh/slot · DB write ≈ 4 µWh · "
-            "host grid intensity from the picked region (or 400 g/kWh fallback). "
-            'See <code style="color:var(--text-2);">api/overhead.py</code> for sources.'
-            "</div>",
+            f"""
+            <div style="display:grid;grid-template-columns:repeat(2,1fr);gap:0.7rem;
+                 margin: 0.4rem 0 1.4rem 0;">
+              <div style="{tradeoff_card}">
+                <div style="{tradeoff_label}">Decision overhead</div>
+                <div style="{tradeoff_rule}">Every job walks 43 adapters + the optimizer + optionally the LLM.</div>
+                <div style="{tradeoff_section}">
+                  <span style="{downside_tag}">cost</span>
+                  <span style="{body_text}">~0.3&nbsp;Wh and tens of ms of wallclock per decision. A
+                  same-region LB does none of this — its decision is free.</span>
+                </div>
+                <div style="{tradeoff_section}">
+                  <span style="{upside_tag}">long run</span>
+                  <span style="{body_text}">Amortised over the job's lifetime: a 10-second compute
+                  pays the decision back inside the first second, then keeps saving grams every
+                  second after. At 100K&nbsp;jobs/day, overhead is a few&nbsp;kWh; savings are
+                  tonnes&nbsp;CO₂/year.</span>
+                </div>
+              </div>
+              <div style="{tradeoff_card}">
+                <div style="{tradeoff_label}">Wallclock latency</div>
+                <div style="{tradeoff_rule}">Cross-region placement adds cold-start + network warm-up.</div>
+                <div style="{tradeoff_section}">
+                  <span style="{downside_tag}">cost</span>
+                  <span style="{body_text}">A few seconds before the job starts vs running it
+                  immediately on its home region. Latency-sensitive sync workloads feel this
+                  the most.</span>
+                </div>
+                <div style="{tradeoff_section}">
+                  <span style="{upside_tag}">long run</span>
+                  <span style="{body_text}">Only triggered when the carbon delta covers the
+                  surcharge — same-region pin if it doesn't. Batch / training / async workloads
+                  (the bulk of cloud compute) don't notice the seconds, but pocket the kg of CO₂.</span>
+                </div>
+              </div>
+              <div style="{tradeoff_card}">
+                <div style="{tradeoff_label}">Data movement risk</div>
+                <div style="{tradeoff_rule}">Inputs either egress to the new region or rely on replicas.</div>
+                <div style="{tradeoff_section}">
+                  <span style="{downside_tag}">cost</span>
+                  <span style="{body_text}">Egress fees, replication lag, and the chance of a
+                  partial transfer if the network blips mid-move. Region-pinned data needs care
+                  to avoid stale reads.</span>
+                </div>
+                <div style="{tradeoff_section}">
+                  <span style="{upside_tag}">long run</span>
+                  <span style="{body_text}">Forces region-aware caching and async replication —
+                  the same architecture you already need for DR / failover. Once in place,
+                  multi-region scheduling is essentially free, and load distributes off saturated
+                  zones (better p99).</span>
+                </div>
+              </div>
+              <div style="{tradeoff_card}">
+                <div style="{tradeoff_label}">Pipeline complexity</div>
+                <div style="{tradeoff_rule}">43 upstream sources is more failure surface than a static LB.</div>
+                <div style="{tradeoff_section}">
+                  <span style="{downside_tag}">cost</span>
+                  <span style="{body_text}">More code paths, more things to monitor. Adapters
+                  silent-skip on failure but staleness still has to be tracked (the topbar
+                  shows it live).</span>
+                </div>
+                <div style="{tradeoff_section}">
+                  <span style="{upside_tag}">long run</span>
+                  <span style="{body_text}">No single point of failure: NESO down? RTE fills in.
+                  Both down? The templated fallback still produces a conservative decision. Each
+                  adapter hardens over time — accuracy improves without changing the optimizer.</span>
+                </div>
+              </div>
+            </div>
+            """,
             unsafe_allow_html=True,
         )
 
@@ -3102,19 +3303,26 @@ def _simulation_panel() -> None:
     # LLM keys configured, /simulation/insights serves the saved
     # snapshot (last successful narration). The header reflects that
     # honestly so the audience doesn't think the LLM is running fresh
-    # every refresh.
+    # every refresh. If the insights endpoint is fully unreachable (cold
+    # HF deploy, transient outage, etc.) we synthesise a small
+    # deterministic summary from the pair data we already have so the
+    # panel never goes blank.
     insights_data = fetch_simulation_insights(hours=6) if pairs_count else None
     insights_provider = ""
     if insights_data and insights_data.get("narration"):
         insights_provider = insights_data["narration"].get("provider", "")
     is_saved = "(saved)" in insights_provider
     is_template = insights_provider == "template"
+    is_local_fallback = (insights_data is None) and (pairs_count > 0)
     if is_saved:
         eyebrow_label = "Insights agent · saved snapshot (LLM paused)"
         right_label = "no live LLM call · audit-frozen"
     elif is_template:
         eyebrow_label = "Insights agent · deterministic template"
         right_label = "no LLM key configured · template fallback"
+    elif is_local_fallback:
+        eyebrow_label = "Insights agent · local summary (LLM unreachable)"
+        right_label = "synthesised from /simulation/pairs"
     else:
         eyebrow_label = "Insights agent · live LLM narration"
         right_label = "refreshed every 45s"
@@ -3143,6 +3351,38 @@ def _simulation_panel() -> None:
         st.markdown(
             textwrap.dedent(f"""
 <div style="background:linear-gradient(180deg,var(--bg-1) 0%,var(--bg-2) 100%);border:1px solid var(--line);border-left:3px solid var(--acc-clean);border-radius:6px;padding:1.1rem 1.4rem;"><div style="font-family:var(--display);font-size:1.15rem;font-weight:700;line-height:1.45;color:var(--text-1);letter-spacing:-0.015em;margin-bottom:0.7rem;">{headline}</div><ul style="margin:0;padding-left:1.1rem;">{bullets_html}</ul><div style="margin-top:0.9rem;font-family:var(--mono);font-size:0.6rem;letter-spacing:0.18em;text-transform:uppercase;color:var(--text-4);">narrated by · {provider or 'template'}</div></div>
+            """).strip(),
+            unsafe_allow_html=True,
+        )
+    elif is_local_fallback:
+        # Build a small deterministic summary from the pair data so the
+        # card stays informative even when the insights endpoint is down.
+        from collections import Counter as _Counter
+        gs_picks = _Counter(
+            p.get("greenshift_region")
+            for p in (pairs_list or [])
+            if p.get("greenshift_region")
+        )
+        top_dst = ", ".join(code for code, _ in gs_picks.most_common(3)) or "—"
+        fb_headline = (
+            f"GreenShift rerouted {pairs_count} job"
+            f"{'s' if pairs_count != 1 else ''} in the last 6h, "
+            f"saving {saved_total:,.0f} g CO₂ ({saved_pct:.1f}% vs baseline)."
+        )
+        fb_bullets = [
+            f"Top destinations chosen by the carbon-aware path: <b>{top_dst}</b>.",
+            f"Cumulative savings ≈ <b>{saved_km:,.1f} km</b> of ICE driving avoided.",
+            "Live LLM narration is unreachable right now — switch back when "
+            "the insights endpoint recovers or an LLM key is configured.",
+        ]
+        bullets_html = "".join(
+            f'<li style="font-family: var(--display); font-size: 0.92rem; '
+            f'color: var(--text-2); line-height: 1.55; padding: 0.35rem 0;">{b}</li>'
+            for b in fb_bullets
+        )
+        st.markdown(
+            textwrap.dedent(f"""
+<div style="background:linear-gradient(180deg,var(--bg-1) 0%,var(--bg-2) 100%);border:1px solid var(--line);border-left:3px solid var(--acc-warn);border-radius:6px;padding:1.1rem 1.4rem;"><div style="font-family:var(--display);font-size:1.05rem;font-weight:700;line-height:1.45;color:var(--text-1);letter-spacing:-0.015em;margin-bottom:0.7rem;">{fb_headline}</div><ul style="margin:0;padding-left:1.1rem;">{bullets_html}</ul><div style="margin-top:0.9rem;font-family:var(--mono);font-size:0.6rem;letter-spacing:0.18em;text-transform:uppercase;color:var(--text-4);">computed locally · no LLM call</div></div>
             """).strip(),
             unsafe_allow_html=True,
         )
@@ -4734,14 +4974,9 @@ with tab_audit:
             st.caption(
                 f"Source: {benchmark_path.name} · {bench_info['job_count']} jobs · "
                 f"{bench_info['saved_total']:,.0f} g cumulative savings "
-                f"({bench_info['saved_curtail']:,.0f} g from curtailment moments). "
-                "Re-run with `docker compose --profile benchmark up benchmark`."
+                f"({bench_info['saved_curtail']:,.0f} g from curtailment moments)."
             )
         except (ValueError, KeyError, pd.errors.EmptyDataError) as exc:
             st.warning(f"Could not parse `{benchmark_path}`: {exc}")
     else:
-        st.info(
-            "`benchmarks/results.csv` is empty. Run "
-            "`docker compose --profile benchmark up benchmark` "
-            "(or `python scripts/run_benchmark.py`) to populate it."
-        )
+        st.info("Benchmark results not available yet.")

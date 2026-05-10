@@ -1,5 +1,7 @@
 # GreenShift
 
+**🟢 Live demo:** [huggingface.co/spaces/Bogdan-ca/greenshift](https://huggingface.co/spaces/Bogdan-ca/greenshift) — deployed on Hugging Face Spaces (Docker SDK, free CPU tier). Direct app URL: [bogdan-ca-greenshift.hf.space](https://bogdan-ca-greenshift.hf.space).
+
 **Carbon-aware workload scheduler with an honest accounting layer.** A
 deterministic optimizer picks every slot; an LLM only narrates what was
 already decided. The dashboard runs the optimizer head-to-head against a

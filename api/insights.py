@@ -145,6 +145,11 @@ def _pair(decisions: list[Decision]) -> list[dict[str, Any]]:
             "baseline_pipeline": (
                 b.overhead.model_dump() if b.overhead else None
             ),
+            # Per-job LLM narration straight off the agent's chain — surfaced
+            # so the dashboard can show *why* this specific decision was made,
+            # not just the aggregated insights at the bottom of the panel.
+            "greenshift_explanation": (g.explanation or "").strip(),
+            "baseline_explanation": (b.explanation or "").strip(),
         })
     pairs.sort(key=lambda p: p["decided_at"], reverse=True)
     return pairs

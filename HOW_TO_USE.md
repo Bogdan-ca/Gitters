@@ -1,5 +1,9 @@
 # GreenShift — how to use every API
 
+> **🟢 Live demo:** [huggingface.co/spaces/Bogdan-ca/greenshift](https://huggingface.co/spaces/Bogdan-ca/greenshift)
+> — deployed on Hugging Face Spaces. Skip the local setup if you just want
+> to click around the dashboard.
+
 Every API listed below is wired into the adapter pipeline. Each one is
 **optional** — adapters silent-skip when their key is unset, so you can
 run the demo with only the no-auth Tier-1 sources and still get full grid

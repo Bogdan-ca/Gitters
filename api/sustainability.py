@@ -16,14 +16,20 @@ Aggregates ~40 government, agency, NGO and operator data sources covering:
   * Operator + regulatory badges — RE100, SBTi, 24/7 CFE, CNDCP, EU CoC,
     EU 2024/1364, EnEfG, IFRS S2, CA SB 253/261, EPA GHGRP and others.
 
-A 60s in-memory TTL cache absorbs dashboard polling — multiple clients hitting
-``/sustainability`` within ``_TTL_SECONDS`` get the same snapshot without
-re-hammering the adapter pipeline.
+Two cache tiers:
+  * In-memory TTL (60 s) — absorbs dashboard polling within a single process.
+  * DB-backed snapshot (1 h) in greenshift.db — survives container restarts
+    so cold boots on HF Spaces / similar return instantly from the last
+    known-good snapshot while a refresh kicks off in the background.
 """
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import os
+import sqlite3
+import time
 from datetime import datetime, timezone
 
 from api.adapters import all_adapters, regions
@@ -36,8 +42,61 @@ from api.contracts import (
 log = logging.getLogger("greenshift.sustainability")
 
 _TTL_SECONDS = 60
+_DB_TTL_SECONDS = 3600  # 1 h — outlast container restarts
 _LOCK = asyncio.Lock()
 _CACHE: dict[str, tuple[float, SustainabilitySnapshot]] = {}
+_DB_CACHE_KEY = "sustainability::snapshot"
+
+
+def _db_path() -> str:
+    return os.getenv("GREENSHIFT_DB", "greenshift.db")
+
+
+def _db_load_snapshot() -> SustainabilitySnapshot | None:
+    """Read the last persisted snapshot from greenshift.db, or None if missing
+    / older than ``_DB_TTL_SECONDS`` / can't be parsed."""
+    try:
+        conn = sqlite3.connect(_db_path())
+        try:
+            row = conn.execute(
+                "SELECT value, stored_at FROM cache WHERE key = ?",
+                (_DB_CACHE_KEY,),
+            ).fetchone()
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        log.warning("sustainability: db cache read failed: %s", exc)
+        return None
+    if row is None:
+        return None
+    value, stored_at = row
+    if (time.time() - float(stored_at)) > _DB_TTL_SECONDS:
+        return None
+    try:
+        return SustainabilitySnapshot.model_validate_json(value)
+    except (ValueError, TypeError) as exc:
+        log.warning("sustainability: db cache parse failed: %s", exc)
+        return None
+
+
+def _db_save_snapshot(snap: SustainabilitySnapshot) -> None:
+    """Persist ``snap`` to greenshift.db. Best-effort — failures don't break
+    the request, only forfeit cross-restart caching for this snapshot."""
+    try:
+        payload = snap.model_dump_json()
+        conn = sqlite3.connect(_db_path())
+        try:
+            conn.execute(
+                "INSERT INTO cache(key, value, stored_at) VALUES(?, ?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value, "
+                "stored_at=excluded.stored_at",
+                (_DB_CACHE_KEY, payload, time.time()),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        log.warning("sustainability: db cache write failed: %s", exc)
 
 
 _METHODOLOGY = [
@@ -190,7 +249,13 @@ async def _hydrate_current_hour() -> SustainabilitySnapshot:
 
 
 async def snapshot() -> SustainabilitySnapshot:
-    """Cached current-hour sustainability snapshot."""
+    """Cached current-hour sustainability snapshot.
+
+    Cache lookup order: in-memory TTL → DB-persisted snapshot (cross-restart)
+    → fresh adapter hydration. The DB layer is the part that lets HF Spaces /
+    similar slow-egress deploys serve a usable response on cold boot instead
+    of timing out while every adapter is dialled the first time.
+    """
     key = "all"
     loop = asyncio.get_running_loop()
     now_ts = loop.time()
@@ -201,8 +266,15 @@ async def snapshot() -> SustainabilitySnapshot:
         cached = _CACHE.get(key)
         if cached and (now_ts - cached[0]) < _TTL_SECONDS:
             return cached[1]
+        # Try the DB-persisted snapshot first — usually instant.
+        if not cached:
+            db_snap = _db_load_snapshot()
+            if db_snap is not None:
+                _CACHE[key] = (loop.time(), db_snap)
+                return db_snap
         fresh = await _hydrate_current_hour()
         _CACHE[key] = (loop.time(), fresh)
+        _db_save_snapshot(fresh)
         return fresh
 
 

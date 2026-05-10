@@ -1,0 +1,329 @@
+{
+  "runs": {
+    "solo_clean": {
+      "world": {
+        "regions": [
+          "DE",
+          "ES",
+          "FR"
+        ],
+        "slots": 72,
+        "hydrate_ms": 1233.4,
+        "adapter_count": 43,
+        "now_floor": "2026-05-09T22:00:00+00:00",
+        "max_deadline": "2026-05-10T22:05:13.645035+00:00"
+      },
+      "optimizer": {
+        "total_g": 89.8,
+        "naive_total_g": 80.0,
+        "per_job": [
+          {
+            "job_id": "solo-clean-1",
+            "region": "FR",
+            "start_time": "2026-05-10T01:00:00+00:00",
+            "execution_g": 80.0,
+            "transfer_g": 9.6,
+            "coldstart_g": 0.2,
+            "total_g": 89.8,
+            "naive_g": 80.0
+          }
+        ],
+        "unassigned": [],
+        "errors": []
+      },
+      "agent": {
+        "total_g": 111.8,
+        "naive_total_g": 115.0,
+        "per_job": [
+          {
+            "job_id": "solo-clean-1",
+            "region": "FR",
+            "start_time": "2026-05-10T09:00:00+00:00",
+            "execution_g": 97.8,
+            "transfer_g": 13.8,
+            "coldstart_g": 0.2,
+            "total_g": 111.8,
+            "naive_g": 115.0
+          }
+        ],
+        "unassigned": [],
+        "errors": [],
+        "status": "submitted",
+        "iterations": 6,
+        "provider": "openai",
+        "rationale": "This plan minimizes total CO2 emissions by selecting the lowest intensity and fossil percentage available."
+      },
+      "comparison": {
+        "fully_assigned": true,
+        "savings_g": -22.0,
+        "savings_pct": -24.5,
+        "winner": "optimizer"
+      },
+      "tool_calls": null
+    },
+    "batch_iberia_3": {
+      "world": {
+        "regions": [
+          "ES",
+          "FR",
+          "PT"
+        ],
+        "slots": 72,
+        "hydrate_ms": 1024.0,
+        "adapter_count": 43,
+        "now_floor": "2026-05-09T22:00:00+00:00",
+        "max_deadline": "2026-05-10T22:05:13.645209+00:00"
+      },
+      "optimizer": {
+        "total_g": 224.7,
+        "naive_total_g": 208.0,
+        "per_job": [
+          {
+            "job_id": "iberia-a",
+            "region": "FR",
+            "start_time": "2026-05-10T01:00:00+00:00",
+            "execution_g": 64.0,
+            "transfer_g": 0.0,
+            "coldstart_g": 0.0,
+            "total_g": 64.0,
+            "naive_g": 64.0
+          },
+          {
+            "job_id": "iberia-b",
+            "region": "FR",
+            "start_time": "2026-05-10T01:00:00+00:00",
+            "execution_g": 96.0,
+            "transfer_g": 14.4,
+            "coldstart_g": 0.2,
+            "total_g": 110.6,
+            "naive_g": 96.0
+          },
+          {
+            "job_id": "iberia-c",
+            "region": "FR",
+            "start_time": "2026-05-10T01:00:00+00:00",
+            "execution_g": 48.0,
+            "transfer_g": 1.9,
+            "coldstart_g": 0.2,
+            "total_g": 50.1,
+            "naive_g": 48.0
+          }
+        ],
+        "unassigned": [],
+        "errors": []
+      },
+      "agent": {
+        "total_g": 0.0,
+        "naive_total_g": 0.0,
+        "per_job": [],
+        "unassigned": [
+          "iberia-a",
+          "iberia-b",
+          "iberia-c"
+        ],
+        "errors": [],
+        "status": "exhausted",
+        "iterations": 8,
+        "provider": "openai",
+        "rationale": ""
+      },
+      "comparison": {
+        "fully_assigned": false,
+        "savings_g": 0.0,
+        "savings_pct": 0.0,
+        "winner": "optimizer (agent did not submit a complete plan)"
+      },
+      "tool_calls": null
+    },
+    "batch_mixed_deadline_5": {
+      "world": {
+        "regions": [
+          "BE",
+          "DE",
+          "DK1",
+          "ES",
+          "FR",
+          "NL",
+          "PT",
+          "SE3"
+        ],
+        "slots": 288,
+        "hydrate_ms": 1580.0,
+        "adapter_count": 43,
+        "now_floor": "2026-05-09T22:00:00+00:00",
+        "max_deadline": "2026-05-11T10:05:13.645216+00:00"
+      },
+      "optimizer": {
+        "total_g": 1744.9,
+        "naive_total_g": 973.5,
+        "per_job": [
+          {
+            "job_id": "mix-tight-1",
+            "region": "DE",
+            "start_time": "2026-05-10T10:00:00+00:00",
+            "execution_g": 605.2,
+            "transfer_g": 0.0,
+            "coldstart_g": 0.0,
+            "total_g": 605.2,
+            "naive_g": 294.0
+          },
+          {
+            "job_id": "mix-tight-2",
+            "region": "DE",
+            "start_time": "2026-05-10T10:00:00+00:00",
+            "execution_g": 756.5,
+            "transfer_g": 42.7,
+            "coldstart_g": 3.6,
+            "total_g": 802.8,
+            "naive_g": 367.5
+          },
+          {
+            "job_id": "mix-loose-1",
+            "region": "FR",
+            "start_time": "2026-05-10T01:00:00+00:00",
+            "execution_g": 128.0,
+            "transfer_g": 19.2,
+            "coldstart_g": 0.2,
+            "total_g": 147.4,
+            "naive_g": 128.0
+          },
+          {
+            "job_id": "mix-loose-2",
+            "region": "FR",
+            "start_time": "2026-05-10T01:00:00+00:00",
+            "execution_g": 96.0,
+            "transfer_g": 0.0,
+            "coldstart_g": 0.0,
+            "total_g": 96.0,
+            "naive_g": 96.0
+          },
+          {
+            "job_id": "mix-loose-3",
+            "region": "SE3",
+            "start_time": "2026-05-10T17:00:00+00:00",
+            "execution_g": 88.0,
+            "transfer_g": 5.3,
+            "coldstart_g": 0.2,
+            "total_g": 93.5,
+            "naive_g": 88.0
+          }
+        ],
+        "unassigned": [],
+        "errors": []
+      },
+      "agent": {
+        "total_g": 0.0,
+        "naive_total_g": 0.0,
+        "per_job": [],
+        "unassigned": [
+          "mix-tight-1",
+          "mix-tight-2",
+          "mix-loose-1",
+          "mix-loose-2",
+          "mix-loose-3"
+        ],
+        "errors": [],
+        "status": "exhausted",
+        "iterations": 8,
+        "provider": "openai",
+        "rationale": ""
+      },
+      "comparison": {
+        "fully_assigned": false,
+        "savings_g": 0.0,
+        "savings_pct": 0.0,
+        "winner": "optimizer (agent did not submit a complete plan)"
+      },
+      "tool_calls": null
+    },
+    "batch_negative_price_2": {
+      "world": {
+        "regions": [
+          "DE",
+          "ES",
+          "FR"
+        ],
+        "slots": 108,
+        "hydrate_ms": 1495.6,
+        "adapter_count": 43,
+        "now_floor": "2026-05-09T22:00:00+00:00",
+        "max_deadline": "2026-05-11T10:05:13.645223+00:00"
+      },
+      "optimizer": {
+        "total_g": 212.2,
+        "naive_total_g": 208.0,
+        "per_job": [
+          {
+            "job_id": "neg-1",
+            "region": "FR",
+            "start_time": "2026-05-10T01:00:00+00:00",
+            "execution_g": 128.0,
+            "transfer_g": 1.9,
+            "coldstart_g": 0.2,
+            "total_g": 130.1,
+            "naive_g": 128.0
+          },
+          {
+            "job_id": "neg-2",
+            "region": "FR",
+            "start_time": "2026-05-10T01:00:00+00:00",
+            "execution_g": 80.0,
+            "transfer_g": 1.9,
+            "coldstart_g": 0.2,
+            "total_g": 82.1,
+            "naive_g": 80.0
+          }
+        ],
+        "unassigned": [],
+        "errors": []
+      },
+      "agent": {
+        "total_g": 0.0,
+        "naive_total_g": 0.0,
+        "per_job": [],
+        "unassigned": [
+          "neg-1",
+          "neg-2"
+        ],
+        "errors": [],
+        "status": "exhausted",
+        "iterations": 8,
+        "provider": "openai",
+        "rationale": ""
+      },
+      "comparison": {
+        "fully_assigned": false,
+        "savings_g": 0.0,
+        "savings_pct": 0.0,
+        "winner": "optimizer (agent did not submit a complete plan)"
+      },
+      "tool_calls": null
+    }
+  },
+  "leaderboard": {
+    "solo_clean": {
+      "fully_assigned": true,
+      "savings_g": -22.0,
+      "savings_pct": -24.5,
+      "winner": "optimizer"
+    },
+    "batch_iberia_3": {
+      "fully_assigned": false,
+      "savings_g": 0.0,
+      "savings_pct": 0.0,
+      "winner": "optimizer (agent did not submit a complete plan)"
+    },
+    "batch_mixed_deadline_5": {
+      "fully_assigned": false,
+      "savings_g": 0.0,
+      "savings_pct": 0.0,
+      "winner": "optimizer (agent did not submit a complete plan)"
+    },
+    "batch_negative_price_2": {
+      "fully_assigned": false,
+      "savings_g": 0.0,
+      "savings_pct": 0.0,
+      "winner": "optimizer (agent did not submit a complete plan)"
+    }
+  }
+}

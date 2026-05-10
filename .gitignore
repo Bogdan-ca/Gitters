@@ -43,5 +43,6 @@ benchmarks/results.csv
 
 # Local agent / tooling artifacts
 .claude/
+.agents/
 .playwright-mcp/
 *.png

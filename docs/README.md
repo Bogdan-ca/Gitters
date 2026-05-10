@@ -1,5 +1,7 @@
 # GreenShift documentation
 
+**🟢 Live demo:** [huggingface.co/spaces/Bogdan-ca/greenshift](https://huggingface.co/spaces/Bogdan-ca/greenshift) — deployed on Hugging Face Spaces. Direct app URL: [bogdan-ca-greenshift.hf.space](https://bogdan-ca-greenshift.hf.space).
+
 Carbon-aware workload scheduler. The deterministic optimizer makes every
 decision; an LLM only narrates what was already decided.
 

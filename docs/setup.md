@@ -6,6 +6,11 @@ end-user how-to (which API does what) see
 [`./architecture.md`](./architecture.md). For demo runbook see
 [`./operations.md`](./operations.md).
 
+> **Don't want to run anything locally?** A live deployment is online at
+> [huggingface.co/spaces/Bogdan-ca/greenshift](https://huggingface.co/spaces/Bogdan-ca/greenshift)
+> (Hugging Face Spaces, Docker SDK, free CPU tier). It runs the same
+> single-container build defined in [`../deploy/huggingface/`](../deploy/huggingface/).
+
 ## Python version
 
 Python 3.10 or newer. The codebase uses `from __future__ import
