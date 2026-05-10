@@ -47,7 +47,7 @@ SUSTAIN_TIMEOUT = 12.0  # /sustainability is the heavy one
 # One quick retry on transient timeouts/connection drops. Anything past
 # the second attempt is a real outage — fall through to the disk cache.
 HTTP_RETRY_DELAY = 0.4
-TEAMS = ["platform", "research", "data", "ml"]
+TEAMS = ["acme-research", "acme-platform"]
 
 # Per-key staleness in seconds. Populated by ``fetch_*`` when serving from
 # the on-disk fallback cache; ``None`` (or absent) means the data we just
@@ -4211,24 +4211,39 @@ with tab_audit:
         unsafe_allow_html=True,
     )
 
-    benchmark_path = Path(__file__).resolve().parent.parent / "benchmarks" / "results.csv"
-    labels = ["naive_avg", "minus_marginal", "minus_transfer", "minus_coldstart", "curtailment_only"]
+    _default_bench = Path(__file__).resolve().parent.parent / "benchmarks" / "results.csv"
+    benchmark_path = Path(os.getenv("GREENSHIFT_BENCH", str(_default_bench)))
+    labels = ["naive avg", "exec savings", "transfer cost", "cold-start cost", "honest total"]
+    measure = ["absolute", "relative", "relative", "relative", "total"]
+    illustrative = [1000, -250, 40, 10, 0]
+    chart_title = "gCO₂ per job · illustrative values"
 
     if benchmark_path.exists():
-        # TODO: aggregate bench rows into the 5 waterfall buckets.
-        values = [1000, -180, -40, -25, -120]
+        df_bench = pd.read_csv(benchmark_path)
+        honest = df_bench[df_bench["mode"] == "honest"]
+        if not honest.empty and {"execution_carbon_g", "transfer_carbon_g", "coldstart_carbon_g"}.issubset(df_bench.columns):
+            naive_avg   = float(honest["naive_estimate_g"].astype(float).mean())
+            exec_avg    = float(honest["execution_carbon_g"].astype(float).mean())
+            transfer_avg = float(honest["transfer_carbon_g"].astype(float).mean())
+            coldstart_avg = float(honest["coldstart_carbon_g"].astype(float).mean())
+            honest_total = exec_avg + transfer_avg + coldstart_avg
+            values = [naive_avg, exec_avg - naive_avg, transfer_avg, coldstart_avg, 0]
+            chart_title = f"gCO₂ per job · {naive_avg:.0f}g → {honest_total:.0f}g"
+        else:
+            st.warning("Benchmark CSV există dar lipsesc coloanele de componente. Rulează din nou `python scripts/run_benchmark.py`.")
+            values = illustrative
     else:
         st.info(
             "Run `python scripts/run_benchmark.py` to populate "
             "`benchmarks/results.csv`. Showing illustrative values until then."
         )
-        values = [1000, -180, -40, -25, -120]
+        values = illustrative
 
     fig = go.Figure(
         go.Waterfall(
             name="carbon",
             orientation="v",
-            measure=["absolute", "relative", "relative", "relative", "total"],
+            measure=measure,
             x=labels,
             y=values,
             textfont={"family": "JetBrains Mono, monospace", "size": 12, "color": "#0f172a"},
@@ -4243,7 +4258,7 @@ with tab_audit:
         plot_bgcolor="rgba(0,0,0,0)",
         font={"family": "JetBrains Mono, monospace", "color": "#475569"},
         title={
-            "text": "gCO₂ per job · 1k → ~635 g",
+            "text": chart_title,
             "font": {"family": "Bricolage Grotesque, sans-serif", "size": 18, "color": "#0f172a"},
         },
         xaxis={"gridcolor": "#e2e8f0", "linecolor": "#cbd5e1"},

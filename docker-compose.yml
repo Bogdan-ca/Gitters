@@ -78,6 +78,7 @@ services:
     environment:
       GREENSHIFT_API: http://api:8000
       GREENSHIFT_DB: /data/greenshift.db
+      GREENSHIFT_BENCH: /app/benchmarks/results.csv
     command:
       - streamlit
       - run
@@ -90,12 +91,7 @@ services:
       - "8501:8501"
     volumes:
       - greenshift-data:/data
-      # Shared benchmark output so the carbon-waterfall tab can render the
-      # CSV the `benchmark` profile writes. Mounted read-only here — only
-      # the benchmark service writes.
-      - benchmarks-data:/app/benchmarks:ro
-      # Bind-mount dashboard/ so editing app.py on the host is picked up
-      # by Streamlit's auto-reload without a container rebuild.
+      - ./benchmarks:/app/benchmarks:ro
       - ./dashboard:/app/dashboard
     restart: unless-stopped
 
@@ -114,11 +110,10 @@ services:
       - greenshift-data:/data
     restart: "no"
 
-  # Carbon-waterfall benchmark runner. Posts a deterministic batch of jobs
-  # into the API in both naive + honest modes, writes results.csv into the
-  # host-side ./benchmarks/ directory that the dashboard bind-mounts. One-shot:
-  # `docker compose --profile benchmark up benchmark`. Tweak the job count via
-  # `BENCH_N` (default 30). Re-runs overwrite the CSV.
+  # Benchmark runner. Posts N synthetic jobs (naive + honest) and writes
+  # results.csv into ./benchmarks/ which the dashboard bind-mounts read-only.
+  # One-shot: `docker compose --profile benchmark run --rm benchmark`.
+  # Tweak job count via BENCH_N (default 30).
   benchmark:
     <<: [*greenshift-image, *greenshift-env]
     container_name: greenshift-benchmark
@@ -175,4 +170,3 @@ services:
 
 volumes:
   greenshift-data:
-  benchmarks-data:
