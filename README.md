@@ -16,8 +16,9 @@ candidate pool, only the policy differs — so the savings claim is auditable.
   `POST /agent/plan` lets an LLM propose schedules in a read-only sandbox
   for an apples-to-apples comparison against the optimizer.
 - **Streamlit dashboard** (`dashboard/app.py`) — four tabs: live simulation
-  with twin cumulative-carbon timelines, grid-status energy map, regional
-  sustainability cards, team carbon budgets.
+  with twin cumulative-carbon timelines, live grid-status energy map,
+  live regional sustainability cards, team carbon budgets. Every cell on
+  every card carries a live reading for that zone.
 - **Adapter pipeline** (`api/adapters/`) — 43 adapters wired in priority
   order. Every one silent-skips on missing creds or upstream failure;
   the optimizer never sees which sources contributed which fields.
