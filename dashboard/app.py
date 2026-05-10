@@ -1457,8 +1457,16 @@ html,body{margin:0;padding:0;background:#f6f8fb;color:#0f172a;
 .stat:last-child{border-right:none}
 .stat .v{color:#0f172a;font-size:18px;font-weight:700;
   font-family:'JetBrains Mono',ui-monospace,monospace;
-  font-feature-settings:'tnum';line-height:1.1}
+  font-feature-settings:'tnum';line-height:1.1;
+  display:inline-block;transform-origin:left center;
+  transition:color 220ms ease}
 .stat .v.accent{color:#16a34a}
+@keyframes statPop {
+  0%   {transform:scale(1);     text-shadow:none}
+  35%  {transform:scale(1.12);  text-shadow:0 0 14px rgba(34,197,94,0.55)}
+  100% {transform:scale(1);     text-shadow:none}
+}
+.stat .v.pop{animation:statPop 380ms ease-out}
 .stat .k{color:#64748b;font-size:9px;letter-spacing:.18em;
   text-transform:uppercase;font-weight:600;margin-top:3px;
   font-family:'JetBrains Mono',ui-monospace,monospace}
@@ -1778,6 +1786,17 @@ for (let i = 0; i < 3; i++) spawnJob();
 // HTML each frame for a tooltip the user mostly isn't hovering.
 let tooltipTick = 0;
 
+// "Impact splash" pop on stat values when a job lands. Restart the CSS
+// animation by removing + reflowing + re-adding the class.
+function popStat(id) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  el.classList.remove("pop");
+  // Force reflow so the next add restarts the animation.
+  void el.offsetWidth;
+  el.classList.add("pop");
+}
+
 function tick(now) {
   const dt = Math.min(0.1, (now - lastFrame) / 1000);
   lastFrame = now;
@@ -1842,6 +1861,27 @@ function tick(now) {
   // Ensure defs is still present at the start.
   if (!fx.contains(fxDefs)) fx.appendChild(fxDefs);
 
+  // "Honeypot" breathing glow on the cleanest region — slow, calm, light
+  // green. Two concentric soft rings whose radius and opacity oscillate on
+  // a ~3.5 s sine so it reads as "calm, attractive destination".
+  if (cleanestCode && dcByCode[cleanestCode]) {
+    const c = dcByCode[cleanestCode];
+    const [hx, hy] = projectXY([c.lat, c.lng]);
+    const breath = (Math.sin(tSec * 1.8) + 1) / 2;  // 0..1
+    for (let k = 0; k < 2; k++) {
+      const ring = document.createElementNS(svgNS, "circle");
+      ring.setAttribute("cx", hx); ring.setAttribute("cy", hy);
+      ring.setAttribute("r",  (16 + k * 7 + breath * 8).toFixed(2));
+      ring.setAttribute("fill", "none");
+      ring.setAttribute("stroke", "#22c55e");
+      ring.setAttribute("stroke-width", k === 0 ? "1.6" : "1");
+      ring.setAttribute("opacity",
+        (0.34 - k * 0.14 + breath * 0.16).toFixed(3));
+      ring.setAttribute("filter", "url(#softglow)");
+      fx.appendChild(ring);
+    }
+  }
+
   // Halo rings around regions that just received a job.
   for (const code in dcByCode) {
     const s = dcByCode[code];
@@ -1875,6 +1915,9 @@ function tick(now) {
         ds.addI += 22;
         ds.addR += 2.5;
       }
+      // "Impact splash" — pop both KPI values when a job lands.
+      popStat("s-jobs");
+      popStat("s-saved");
       continue;
     }
     const tParam = easeInOut(Math.max(0, Math.min(1, tRaw)));
@@ -1888,35 +1931,29 @@ function tick(now) {
     const cx = (sx + dx) / 2 + nx * lift;
     const cy = (sy + dy) / 2 + ny * lift;
 
-    // Faded full arc (the "track" the energy follows).
-    const track = document.createElementNS(svgNS, "path");
-    track.setAttribute("d", "M " + sx + " " + sy + " Q " + cx + " " + cy + " " + dx + " " + dy);
-    track.setAttribute("fill", "none");
-    track.setAttribute("stroke", "rgba(22,163,74,0.18)");
-    track.setAttribute("stroke-width", "1");
-    track.setAttribute("stroke-linecap", "round");
-    track.setAttribute("stroke-dasharray", "3 4");
-    fx.appendChild(track);
-
-    // Bright leading segment — a short bezier from t-0.18 to t.
-    const t1 = Math.max(0, tParam - 0.18);
-    const t2 = tParam;
-    const lead = document.createElementNS(svgNS, "path");
-    const segPts = [];
-    const SEG_RES = 8;
-    for (let k = 0; k <= SEG_RES; k++) {
-      const tt = t1 + (t2 - t1) * (k / SEG_RES);
-      const [px, py] = bezierAt(sx, sy, cx, cy, dx, dy, tt);
-      segPts.push((k === 0 ? "M " : "L ") + px.toFixed(1) + " " + py.toFixed(1));
-    }
-    lead.setAttribute("d", segPts.join(" "));
-    lead.setAttribute("fill", "none");
-    lead.setAttribute("stroke", "#16a34a");
-    lead.setAttribute("stroke-width", "2.2");
-    lead.setAttribute("stroke-linecap", "round");
-    lead.setAttribute("opacity", (tRaw < 0.1 ? tRaw / 0.1 : (tRaw > 0.9 ? (1-tRaw)/0.1 : 1)) * 0.85);
-    lead.setAttribute("filter", "url(#softglow)");
-    fx.appendChild(lead);
+    // "Carbon trail" tracing line — semi-transparent green arc that DRAWS
+    // progressively from src to current particle position via dashoffset
+    // animation, then fades out fast as the job lands. We compute the
+    // path's total length after appending so dashoffset is accurate.
+    const trail = document.createElementNS(svgNS, "path");
+    trail.setAttribute("d",
+      "M " + sx + " " + sy + " Q " + cx + " " + cy + " " + dx + " " + dy);
+    trail.setAttribute("fill", "none");
+    trail.setAttribute("stroke", "#16a34a");
+    trail.setAttribute("stroke-width", "1.6");
+    trail.setAttribute("stroke-linecap", "round");
+    fx.appendChild(trail);
+    const totalLen = trail.getTotalLength();
+    const drawnLen = totalLen * tParam;
+    // Visible from start to drawnLen, then a huge gap so the rest is hidden.
+    trail.setAttribute("stroke-dasharray",
+      drawnLen.toFixed(1) + " " + (totalLen + 2).toFixed(1));
+    // Fast fade in the first 8% of travel, fast fade-out in the last 12%.
+    const trailOp = tRaw < 0.08 ? (tRaw / 0.08) * 0.45 :
+                    tRaw > 0.88 ? ((1 - tRaw) / 0.12) * 0.45 :
+                                  0.45;
+    trail.setAttribute("opacity", trailOp.toFixed(3));
+    trail.setAttribute("filter", "url(#softglow)");
 
     // Comet trail: 5 dots tailing the leader, decreasing radius + opacity.
     const TRAIL = 5;
