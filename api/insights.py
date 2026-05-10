@@ -13,13 +13,16 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 from api import agent
 from api.contracts import Decision
 from api.db.connection import connect
+from api.zones import zone_of
 
 log = logging.getLogger("greenshift.insights")
 
@@ -114,6 +117,11 @@ def _pair(decisions: list[Decision]) -> list[dict[str, Any]]:
         net_saved = (baseline_g - greenshift_g) - (greenshift_overhead - baseline_overhead)
         pairs.append({
             "base_id": base_id,
+            # Source region — both twins share the same job source by
+            # construction in the simulator, so we read it off whichever
+            # decision has it. Older audit rows without source_region fall
+            # back to None and the dashboard hides arcs for that pair.
+            "source_region": b.source_region or g.source_region,
             "baseline_region": b.region,
             "baseline_g": baseline_g,
             "baseline_overhead_g": round(baseline_overhead, 4),
@@ -154,6 +162,9 @@ def _aggregate(pairs: list[dict[str, Any]]) -> dict[str, Any]:
             "greenshift_avg_g": 0.0,
             "baseline_regions": {},
             "greenshift_regions": {},
+            "baseline_zones": {},
+            "greenshift_zones": {},
+            "zone_savings": [],
             "curtailment_hits": 0,
             "negative_price_hits": 0,
             "best_pair": None,
@@ -200,8 +211,95 @@ def _aggregate(pairs: list[dict[str, Any]]) -> dict[str, Any]:
     baseline_regions = Counter(p["baseline_region"] for p in pairs if p["baseline_region"])
     greenshift_regions = Counter(p["greenshift_region"] for p in pairs if p["greenshift_region"])
 
+    # Zone-level rollup. Each "data point" in this view covers a whole zone
+    # (EU Central, EU North, ...) so totals are robust to single-country
+    # outliers and the LLM has fewer, larger buckets to reason about.
+    baseline_zones: Counter[str] = Counter()
+    greenshift_zones: Counter[str] = Counter()
+    zone_baseline_g: dict[str, float] = defaultdict(float)
+    zone_greenshift_g: dict[str, float] = defaultdict(float)
+    zone_baseline_oh: dict[str, float] = defaultdict(float)
+    zone_greenshift_oh: dict[str, float] = defaultdict(float)
+    zone_pairs: dict[str, int] = defaultdict(int)
+    for p in pairs:
+        b_zone = zone_of(p["baseline_region"])
+        g_zone = zone_of(p["greenshift_region"])
+        baseline_zones[b_zone] += 1
+        greenshift_zones[g_zone] += 1
+        # Attribute the pair's totals to the *baseline* zone so the
+        # zone_savings table answers "for jobs whose source zone was X,
+        # how much did GreenShift save?". That's the question a capacity
+        # planner actually asks.
+        zone_baseline_g[b_zone] += p["baseline_g"]
+        zone_greenshift_g[b_zone] += p["greenshift_g"]
+        zone_baseline_oh[b_zone] += p.get("baseline_overhead_g", 0.0) or 0.0
+        zone_greenshift_oh[b_zone] += p.get("greenshift_overhead_g", 0.0) or 0.0
+        zone_pairs[b_zone] += 1
+
+    zone_savings: list[dict[str, Any]] = []
+    for z, count in sorted(zone_pairs.items(), key=lambda kv: kv[1], reverse=True):
+        b_g = zone_baseline_g[z]
+        g_g = zone_greenshift_g[z]
+        saved = b_g - g_g
+        pct = (saved / b_g * 100.0) if b_g else 0.0
+        # Switch overhead = the *extra* CO2 GreenShift burned over the LB's
+        # constant-time route, per job. Almost always small (mg range) but
+        # we track it so the dashboard can show the bad side.
+        oh_delta = zone_greenshift_oh[z] - zone_baseline_oh[z]
+        oh_per_job_mg = (oh_delta / count * 1000.0) if count else 0.0
+        zone_savings.append({
+            "zone": z,
+            "pairs": count,
+            "baseline_g": round(b_g, 1),
+            "greenshift_g": round(g_g, 1),
+            "saved_g": round(saved, 1),
+            "saved_pct": round(pct, 1),
+            "overhead_per_job_mg": round(oh_per_job_mg, 3),
+            "overhead_delta_g": round(oh_delta, 4),
+        })
+
     best_pair = max(pairs, key=lambda p: p["saved_g"])
     worst_pair = min(pairs, key=lambda p: p["saved_g"])
+
+    # AUDIT_SPATIAL_VS_TEMPORAL: split the headline into the two levers
+    # so the audience knows which one is doing the work. The audit
+    # flagged that the demo was being sold as "carbon-aware temporal +
+    # spatial" while in practice almost all savings come from spatial
+    # routing (region pick), because /live is a single hourly snapshot.
+    #
+    # Classification (approximate but honest):
+    #   pure_spatial   — different region, same hour: savings are pure region pick.
+    #   pure_temporal  — same region, different hour: savings are pure time-shift.
+    #   mixed          — both differ: split 50/50 between the two buckets.
+    #   tied           — same region, same hour: GreenShift agreed with the LB.
+    spatial_g = 0.0
+    temporal_g = 0.0
+    spatial_pairs = 0
+    temporal_pairs = 0
+    mixed_pairs = 0
+    tied_pairs = 0
+    for p in pairs:
+        same_region = p["baseline_region"] == p["greenshift_region"]
+        same_hour = (p.get("baseline_start") == p.get("greenshift_start"))
+        s = p["saved_g"]
+        if same_region and same_hour:
+            tied_pairs += 1
+        elif same_region:
+            temporal_g += s
+            temporal_pairs += 1
+        elif same_hour:
+            spatial_g += s
+            spatial_pairs += 1
+        else:
+            spatial_g += s * 0.5
+            temporal_g += s * 0.5
+            mixed_pairs += 1
+    spatial_pct_of_savings = (
+        100.0 * spatial_g / saved_total if saved_total else 0.0
+    )
+    temporal_pct_of_savings = (
+        100.0 * temporal_g / saved_total if saved_total else 0.0
+    )
 
     return {
         "pairs_count": len(pairs),
@@ -213,6 +311,18 @@ def _aggregate(pairs: list[dict[str, Any]]) -> dict[str, Any]:
         "greenshift_avg_g": round(greenshift_total / len(pairs), 1),
         "baseline_regions": dict(baseline_regions.most_common(8)),
         "greenshift_regions": dict(greenshift_regions.most_common(8)),
+        "baseline_zones": dict(baseline_zones.most_common()),
+        "greenshift_zones": dict(greenshift_zones.most_common()),
+        "zone_savings": zone_savings,
+        # Spatial vs temporal split — see classification above.
+        "spatial_savings_g":  round(spatial_g, 1),
+        "temporal_savings_g": round(temporal_g, 1),
+        "spatial_pct_of_savings":  round(spatial_pct_of_savings, 1),
+        "temporal_pct_of_savings": round(temporal_pct_of_savings, 1),
+        "spatial_pairs":  spatial_pairs,
+        "temporal_pairs": temporal_pairs,
+        "mixed_pairs":    mixed_pairs,
+        "tied_pairs":     tied_pairs,
         "curtailment_hits": sum(1 for p in pairs if p["curtailment"]),
         "negative_price_hits": sum(1 for p in pairs if p["negative_price"]),
         "best_pair": {
@@ -312,6 +422,58 @@ def _template_narration(agg: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+# --- saved-snapshot persistence --------------------------------------------
+# A frozen LLM narration pinned to disk. Whenever the provider chain returns
+# a real response we save it here; whenever the chain falls through to the
+# deterministic template (e.g. all LLM keys paused), we serve the saved
+# snapshot instead — same shape, just labelled so the dashboard can show
+# "narrated by · openai (saved)". Lives next to the SQLite db so it shares
+# the persisted volume in the docker setup.
+
+def _saved_path() -> Path:
+    """Resolve where the frozen narration lives. Co-located with the DB."""
+    db_path = os.getenv("GREENSHIFT_DB", "greenshift.db")
+    return Path(db_path).resolve().parent / "insights_saved.json"
+
+
+def _save_narration(narration: dict[str, Any]) -> None:
+    """Persist a fresh LLM narration so it survives provider downtime."""
+    try:
+        path = _saved_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "saved_at": datetime.now(timezone.utc).isoformat(),
+            "narration": narration,
+        }
+        path.write_text(json.dumps(payload, indent=2))
+    except OSError as exc:
+        log.warning("could not persist saved insights: %s", exc)
+
+
+def _load_saved_narration() -> dict[str, Any] | None:
+    """Return the most recent persisted LLM narration, or None if missing."""
+    path = _saved_path()
+    if not path.exists():
+        return None
+    try:
+        payload = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError) as exc:
+        log.warning("saved insights unreadable (%s): %s", path, exc)
+        return None
+    narration = payload.get("narration")
+    if not isinstance(narration, dict):
+        return None
+    saved_at = payload.get("saved_at")
+    base_provider = narration.get("provider", "unknown")
+    # Tag the provider so the dashboard can surface "this is the saved
+    # snapshot, not a live call" without changing its render code.
+    return {
+        **narration,
+        "provider": f"{base_provider} (saved)",
+        "saved_at": saved_at,
+    }
+
+
 def _validate_llm(data: dict[str, Any]) -> dict[str, Any] | None:
     headline = data.get("headline")
     bullets = data.get("bullets", [])
@@ -351,9 +513,19 @@ async def _narrate(agg: dict[str, Any], pairs: list[dict[str, Any]]) -> dict[str
         data, provider = result
         validated = _validate_llm(data)
         if validated is not None:
-            return {**validated, "provider": provider}
+            narration = {**validated, "provider": provider}
+            # Persist so future requests can reuse this even if every
+            # LLM provider is later paused or fails.
+            _save_narration(narration)
+            return narration
         log.info("insights LLM response malformed; falling back to template")
 
+    # No live LLM available. Prefer the most recent saved LLM snapshot
+    # over the deterministic template — same shape, but real prose from
+    # the last successful call.
+    saved = _load_saved_narration()
+    if saved is not None:
+        return saved
     return _template_narration(agg)
 
 
