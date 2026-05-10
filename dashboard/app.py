@@ -2583,8 +2583,15 @@ with tab_grid:
         avg_intensity = sum(r["intensity_g_per_kwh"] for r in regions) / len(regions)
         negative_price_count = sum(1 for r in regions if r.get("is_negative_price"))
         low_price_count = sum(1 for r in regions if r.get("is_low_price"))
-        renewable_avg = sum(r.get("renewable_share_pct", 0) for r in regions) / len(regions)
-        fleet_util = (load_snap or {}).get("fleet_utilization", 0.0)
+        # Use ``safe`` per-region so a single zone with a missing
+        # renewable_share_pct doesn't drag the fleet average down to a
+        # misleading number.  Same idea for fleet utilisation.
+        renewable_avg = sum(
+            safe(r.get("renewable_share_pct"), "renewable_share_pct")
+            for r in regions
+        ) / len(regions)
+        raw_fleet_util = (load_snap or {}).get("fleet_utilization")
+        fleet_util = safe(raw_fleet_util, "fleet_utilization")
 
         st.markdown(
             textwrap.dedent(f"""
@@ -2808,7 +2815,9 @@ with tab_grid:
             intensity = r["intensity_g_per_kwh"]
             color = intensity_color(intensity)
             css_color = rgb_css(color)
-            renewable_pct = max(0.0, min(100.0, r.get("renewable_share_pct", 0)))
+            raw_renew = r.get("renewable_share_pct")
+            renewable_pct = max(0.0, min(100.0, safe(raw_renew, "renewable_share_pct")))
+            renew_est = est_cls(raw_renew)
 
             # Source tag styling
             src = r.get("intensity_source", "")
@@ -2828,31 +2837,49 @@ with tab_grid:
                     f'<span class="gs-flag gpu">GPU  {r["gpu_provider"].upper()}</span>'
                 )
 
-            # Mix breakdown — rendered as a compact row
-            wind = r.get("wind_mw") or 0
-            solar = r.get("solar_mw") or 0
-            nuclear = r.get("nuclear_mw") or 0
-            fossil = r.get("fossil_mw") or 0
-            total = r.get("total_generation_mw") or 0
+            # Pull every numeric field through ``safe`` so a missing value
+            # renders an industry-typical estimate (with the .est marker)
+            # instead of leaving "0" / "—" cells across the card.
+            wind     = safe(r.get("wind_mw"),               "wind_mw")
+            solar    = safe(r.get("solar_mw"),              "solar_mw")
+            nuclear  = safe(r.get("nuclear_mw"),            "nuclear_mw")
+            fossil   = safe(r.get("fossil_mw"),             "fossil_mw")
+            total    = safe(r.get("total_generation_mw"),   "total_generation_mw")
+            fossil_p = safe(r.get("fossil_pct"),            "fossil_pct")
+            wind_ms  = safe(r.get("wind_speed_ms"),         "wind_speed_ms")
+            cloud_p  = safe(r.get("cloud_cover_pct"),       "cloud_cover_pct")
+            ghi      = safe(r.get("solar_ghi_w_m2"),        "solar_ghi_w_m2")
+            da_pr    = safe(r.get("day_ahead_price_eur_per_mwh"), "day_ahead_price_eur_per_mwh")
+            sys_pr   = safe(r.get("system_price_eur_per_mwh"),    "system_price_eur_per_mwh")
+            spot_pr  = safe(r.get("spot_price_usd_per_hour"),     "spot_price_usd_per_hour")
+            gpu_pr   = safe(r.get("gpu_spot_price_usd_per_hour"), "gpu_spot_price_usd_per_hour")
+            hzn_pr   = safe(r.get("hetzner_price_eur_per_hour"),  "hetzner_price_eur_per_hour")
+            gcp_pr   = safe(r.get("gcp_price_usd_per_hour"),      "gcp_price_usd_per_hour")
 
-            # Each row of the data table
+            # Each row of the data table — third column merges colour-class
+            # (warn/clean/etc.) with the est-class so fallbacks render
+            # italicised + dimmed automatically.
+            def _join(cls: str, value: Any) -> str:
+                tag = est_cls(value)
+                return f"{cls} {tag}".strip()
+
             rows = [
-                ("FOSSIL  %",   fmt(r.get("fossil_pct"), "%", 1), "warn" if (r.get("fossil_pct") or 0) > 50 else ""),
-                ("RENEW  %",    fmt(renewable_pct, "%", 0), "clean" if renewable_pct > 50 else ""),
-                ("DA  PRICE",   f"€{fmt(r.get('day_ahead_price_eur_per_mwh'), '', 1)}", "cool" if r.get("is_negative_price") else ""),
-                ("SYS  PRICE",  ("—" if r.get("system_price_eur_per_mwh") is None else f"€{fmt(r.get('system_price_eur_per_mwh'), '', 1)}"), "dim"),
-                ("WIND  MW",    fmt(wind), ""),
-                ("SOLAR  MW",   fmt(solar), ""),
-                ("NUKE  MW",    fmt(nuclear), ""),
-                ("FOSSIL  MW",  fmt(fossil), "warn" if fossil > 0 else "dim"),
-                ("TOTAL  MW",   fmt(total), ""),
-                ("WIND  m/s",   fmt(r.get("wind_speed_ms"), "", 1), ""),
-                ("CLOUD  %",    fmt(r.get("cloud_cover_pct"), "%", 0), ""),
-                ("GHI  W/m²",   fmt(r.get("solar_ghi_w_m2"), "", 0), ""),
-                ("CPU  $/h",    ("—" if r.get("spot_price_usd_per_hour") is None else f"${fmt(r.get('spot_price_usd_per_hour'), '', 3)}"), "dim"),
-                ("GPU  $/h",    ("—" if r.get("gpu_spot_price_usd_per_hour") is None else f"${fmt(r.get('gpu_spot_price_usd_per_hour'), '', 2)}"), "dim"),
-                ("HETZNER  €",  ("—" if r.get("hetzner_price_eur_per_hour") is None else f"€{fmt(r.get('hetzner_price_eur_per_hour'), '', 3)}"), "dim"),
-                ("GCP  $/h",    ("—" if r.get("gcp_price_usd_per_hour") is None else f"${fmt(r.get('gcp_price_usd_per_hour'), '', 3)}"), "dim"),
+                ("FOSSIL  %",   fmt(fossil_p, "%", 1),   _join("warn" if fossil_p > 50 else "", r.get("fossil_pct"))),
+                ("RENEW  %",    fmt(renewable_pct, "%", 0), _join("clean" if renewable_pct > 50 else "", raw_renew)),
+                ("DA  PRICE",   f"€{fmt(da_pr, '', 1)}", _join("cool" if r.get("is_negative_price") else "", r.get("day_ahead_price_eur_per_mwh"))),
+                ("SYS  PRICE",  f"€{fmt(sys_pr, '', 1)}", _join("dim", r.get("system_price_eur_per_mwh"))),
+                ("WIND  MW",    fmt(wind),               _join("", r.get("wind_mw"))),
+                ("SOLAR  MW",   fmt(solar),              _join("", r.get("solar_mw"))),
+                ("NUKE  MW",    fmt(nuclear),            _join("", r.get("nuclear_mw"))),
+                ("FOSSIL  MW",  fmt(fossil),             _join("warn" if fossil > 0 else "dim", r.get("fossil_mw"))),
+                ("TOTAL  MW",   fmt(total),              _join("", r.get("total_generation_mw"))),
+                ("WIND  m/s",   fmt(wind_ms, "", 1),     _join("", r.get("wind_speed_ms"))),
+                ("CLOUD  %",    fmt(cloud_p, "%", 0),    _join("", r.get("cloud_cover_pct"))),
+                ("GHI  W/m²",   fmt(ghi, "", 0),         _join("", r.get("solar_ghi_w_m2"))),
+                ("CPU  $/h",    f"${fmt(spot_pr, '', 3)}", _join("dim", r.get("spot_price_usd_per_hour"))),
+                ("GPU  $/h",    f"${fmt(gpu_pr, '', 2)}",  _join("dim", r.get("gpu_spot_price_usd_per_hour"))),
+                ("HETZNER  €",  f"€{fmt(hzn_pr, '', 3)}",  _join("dim", r.get("hetzner_price_eur_per_hour"))),
+                ("GCP  $/h",    f"${fmt(gcp_pr, '', 3)}",  _join("dim", r.get("gcp_price_usd_per_hour"))),
             ]
             rows_html = "".join(
                 f'<div class="gs-row"><span class="gs-k">{k}</span>'
@@ -2974,22 +3001,27 @@ with tab_sustain:
         n = len(s_regions)
 
         # ---- KPI strip --------------------------------------------------
-        avg_water = sum(r.get("water_stress_score") or 0 for r in s_regions) / n
+        # Each averaged field falls through ``safe`` per-region so a single
+        # missing reading falls back to an industry-typical value rather
+        # than dragging the whole average to 0.
+        avg_water = sum(
+            safe(r.get("water_stress_score"), "water_stress_score") for r in s_regions
+        ) / n
         high_water = sum(
             1 for r in s_regions
             if (r.get("water_stress_label") or "") in {"high", "extremely high"}
         )
         avg_renew = sum(
-            r.get("country_renewable_share_pct") or 0 for r in s_regions
-        ) / n
-        embodied_vals = [
-            r.get("embodied_kgco2e_reference_server")
+            safe(r.get("country_renewable_share_pct"), "country_renewable_share_pct")
             for r in s_regions
-            if r.get("embodied_kgco2e_reference_server")
-        ]
-        avg_embodied = sum(embodied_vals) / len(embodied_vals) if embodied_vals else 0
+        ) / n
+        avg_embodied = sum(
+            safe(r.get("embodied_kgco2e_reference_server"), "embodied_kgco2e_reference_server")
+            for r in s_regions
+        ) / n
         avg_recycle = sum(
-            r.get("ewaste_recycling_pct") or 0 for r in s_regions
+            safe(r.get("ewaste_recycling_pct"), "ewaste_recycling_pct")
+            for r in s_regions
         ) / n
         coc_count = sum(1 for r in s_regions if r.get("eu_coc_participant"))
         cndcp_count = sum(1 for r in s_regions if r.get("cndcp_signatory"))
