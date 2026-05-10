@@ -35,6 +35,8 @@ import streamlit.components.v1 as components
 
 import sys as _sys
 _sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from _audit_math import pair_waterfall_buckets, bench_waterfall_buckets
 import cache as disk_cache  # noqa: E402  (sibling module; Streamlit run as script)
 
 API_URL = os.getenv("GREENSHIFT_API", "http://localhost:8000")
@@ -2142,25 +2144,33 @@ function profileFor(code) {
     nBase:10, nAmp:1.0, phase: ((code || "").charCodeAt(0) % 7) * 0.3};
 }
 
-// Decide whether to use real /live values or simulated profiles. If real
-// intensities are uniform (variance < threshold) it means upstream adapters
-// are on the fallback — synthesise per-region values from REGION_PROFILES so
-// the map isn't a sea of orange.
-const _liveInts = REGIONS.map(r => r.intensity).filter(v => v != null);
-const _meanInt  = _liveInts.length
-  ? _liveInts.reduce((a,b)=>a+b,0) / _liveInts.length : 0;
-const _varInt   = _liveInts.length
-  ? _liveInts.reduce((a,b)=>a+(b-_meanInt)*(b-_meanInt),0) / _liveInts.length : 0;
-const USE_PROFILE = _liveInts.length === 0 || _varInt < 50; // stddev < ~7
+// Decide PER FIELD whether to use real /live values or simulated profiles.
+// Some upstream adapters return varied intensity but a uniform 0% renewable
+// share (or vice versa). When the live values for a field have no spread
+// across regions, fall back to REGION_PROFILES so the map shows the
+// realistic regional dispersion the demo wants to communicate.
+function _spread(vals) {
+  if (!vals.length) return 0;
+  const m = vals.reduce((a,b)=>a+b,0) / vals.length;
+  return vals.reduce((a,b)=>a+(b-m)*(b-m),0) / vals.length;
+}
+const _liveInts = REGIONS.map(r => r.intensity)    .filter(v => v != null);
+const _liveRens = REGIONS.map(r => r.renewable_pct).filter(v => v != null);
+const USE_PROFILE_INT = _liveInts.length === 0 || _spread(_liveInts) < 50;
+const USE_PROFILE_REN = _liveRens.length === 0 || _spread(_liveRens) < 25;
+// `USE_PROFILE` kept for the synthetic-flow scoring helper below — true if
+// EITHER field is uniform, since either case means upstream is degraded.
+const USE_PROFILE = USE_PROFILE_INT || USE_PROFILE_REN;
 
 const dcByCode = {};
 for (const r of REGIONS) {
   const prof = profileFor(r.code);
-  // Anchor the wave on real /live data when we have varied values; otherwise
-  // anchor on the profile baseline so the map shows realistic dispersion.
-  const baseInt = (USE_PROFILE || r.intensity == null) ? prof.iBase : r.intensity;
-  const baseRen = (USE_PROFILE || r.renewable_pct == null) ? prof.rBase
-                                                            : r.renewable_pct;
+  // Anchor each field on real /live data only when that field has varied
+  // values across regions; otherwise anchor on the profile baseline.
+  const baseInt = (USE_PROFILE_INT || r.intensity == null)
+    ? prof.iBase : r.intensity;
+  const baseRen = (USE_PROFILE_REN || r.renewable_pct == null)
+    ? prof.rBase : r.renewable_pct;
 
   const marker = L.circleMarker([r.lat, r.lng], {
     radius: 11,
@@ -2286,10 +2296,13 @@ function spawnJob() {
   });
   // Departure side-effects: source heats up and *sheds* a chunk of intensity
   // (its load just shrank). Decays linearly via per-frame relaxation.
+  // Caps prevent runaway accumulation when the round-robin cursor revisits
+  // the same region quickly (otherwise tooltip values can drift to 0/100).
   if (dcByCode[p.src]) {
-    dcByCode[p.src].tintHot = 1.0;
-    dcByCode[p.src].shedI  += 35;        // gCO₂/kWh shed
-    dcByCode[p.src].shedR  += 4;         // % renew bump from offloading dirty load
+    const ss = dcByCode[p.src];
+    ss.tintHot = 1.0;
+    ss.shedI = Math.min(60, ss.shedI + 35);   // cap at 60 g/kWh delta
+    ss.shedR = Math.min(8,  ss.shedR + 4);    // cap at +8 % renew
   }
 }
 function projectXY(latlng) {
@@ -2357,9 +2370,13 @@ function tick(now) {
     // moves on outage / dispatch curtailment) phase-shifted from renew so
     // they don't track in lockstep.
     const nWave = s.nAmp * Math.sin((simHour / 24) * 2 * Math.PI + s.phase + 3.4);
-    // Apply swap deltas: shedI lowers, addI raises; cap renewable in [0,100].
-    const dispInt = Math.max(0, s.iBase + iWave - s.shedI + s.addI);
-    let dispRen  = Math.max(0, Math.min(100,
+    // Apply swap deltas: shedI/shedR are positive on offload (region looks
+    // greener), addI/addR are positive on absorb (region looks dirtier).
+    // Lower bound is a small floor (3% renew / 5 g/kWh) so tooltips never
+    // show a hard zero — that reads as a broken sensor rather than the
+    // intended "very clean".
+    const dispInt = Math.max(5, s.iBase + iWave - s.shedI + s.addI);
+    let dispRen = Math.max(3, Math.min(100,
                             s.rBase + rWave + s.shedR - s.addR));
     let dispNuke = Math.max(0, Math.min(100, s.nBase + nWave));
     let dispFossil = Math.max(0, 100 - dispRen - dispNuke);
@@ -2459,8 +2476,10 @@ function tick(now) {
       if (ds) {
         ds.tintCool = 1.0;
         ds.halo = 1.0;
-        ds.addI += 22;
-        ds.addR += 2.5;
+        // Caps so a hot destination (one chosen by many flows in a short
+        // window) doesn't see addI / addR pile up faster than they decay.
+        ds.addI = Math.min(50, ds.addI + 22);   // cap at +50 g/kWh
+        ds.addR = Math.min(6,  ds.addR + 2.5);  // cap at -6 % renew
       }
       // "Impact splash" — pop both KPI values when a job lands.
       popStat("s-jobs");
@@ -4130,140 +4149,556 @@ with tab_sustain:
 
 
 # ===========================================================================
-# TAB 3: AUDIT — decision trace (most-recent run) + carbon waterfall
+# TAB 3: AUDIT — live decision log driven by /simulation/pairs
 # ===========================================================================
+#
+# This tab is a click-driven audit log of the live simulator's GreenShift vs
+# baseline pairs. The user clicks any pair in the timeline (or picks one from
+# the selectbox fallback) and the rest of the page renders that decision's
+# audit: trace metrics, per-pair waterfall, rejected alternatives, mini map.
+# Below, an hour×region heatmap of average savings surfaces "when to schedule"
+# patterns; the bottom waterfall aggregates the benchmark CSV.
 
-with tab_audit:
-    # --- Decision trace ----------------------------------------------------
-    st.markdown(
-        textwrap.dedent("""
-        <div class="gs-section">
-            <div>
-                <div class="gs-eyebrow">Audit · most recent run</div>
-                <h2>Decision <em>trace</em></h2>
-            </div>
-        </div>
-        """).strip(),
-        unsafe_allow_html=True,
+def _audit_kpi_html(summary: dict, pairs_count: int) -> str:
+    """Compact 4-tile KPI row sourced entirely from /simulation/pairs.summary."""
+    if not summary:
+        return ""
+    saved_total = float(summary.get("saved_total_g") or 0.0)
+    baseline_total = float(summary.get("baseline_total_g") or 0.0)
+    pairs_with_savings = int(summary.get("pairs_count") or 0)
+    win_rate = (saved_total / baseline_total * 100.0) if baseline_total > 0 else 0.0
+    best = summary.get("best_pair") or {}
+    best_str = (
+        f"{best.get('baseline_region', '—')} → {best.get('greenshift_region', '—')} · "
+        f"{(best.get('saved_g') or 0) / 1000:.1f} kg"
+        if best else "—"
     )
 
-    decisions = fetch_decisions(limit=1)
-    if not decisions:
-        st.info(
-            "No decisions yet. POST a job to `/jobs` to populate this view — "
-            "see `HOW_TO_USE.md` for an example payload."
-        )
-    else:
-        decision = decisions[0]
-        # NB: don't name this `components` — it would shadow the
-        # ``streamlit.components.v1`` module imported at module scope.
-        carbon_components = decision.get("components", {}) or {}
+    def fmt_g(g: float) -> str:
+        return f"{g/1000:.1f} kg" if abs(g) >= 1000 else f"{g:,.0f} g"
 
-        col_a, col_b, col_c, col_d = st.columns(4)
-        col_a.metric("Region", decision.get("region") or "REFUSED")
-        col_b.metric("Total carbon (g)", f"{carbon_components.get('total_carbon_g', 0):,.1f}")
-        col_c.metric("Naive baseline (g)", f"{decision.get('naive_estimate_g', 0):,.1f}")
-        col_d.metric(
-            "Honest savings (g)",
-            f"{decision.get('honest_savings_g', 0):,.1f}",
-            delta=f"{decision.get('honest_savings_g', 0):,.1f} g vs naive",
-        )
-
-        st.markdown(
-            f'<div style="font-family: var(--display); font-size: 1rem; '
-            f'color: var(--text-2); margin: 0.8rem 0 1.4rem 0; '
-            f'padding: 0.9rem 1.1rem; border-left: 3px solid var(--acc-clean); '
-            f'background: var(--bg-1); border-radius: 0 4px 4px 0;">'
-            f'<b style="color: var(--text-1);">Explanation:</b> '
-            f'{decision.get("explanation", "—")}</div>',
-            unsafe_allow_html=True,
-        )
-
-        breakdown = pd.DataFrame([{
-            "execution_g":     carbon_components.get("execution_carbon_g"),
-            "transfer_g":      carbon_components.get("transfer_carbon_g"),
-            "coldstart_g":     carbon_components.get("coldstart_carbon_g"),
-            "total_g":         carbon_components.get("total_carbon_g"),
-            "curtailment":     decision.get("curtailment_active"),
-            "budget_remain_g": decision.get("budget_remaining_g"),
-        }])
-        st.dataframe(breakdown, use_container_width=True, hide_index=True)
-
-        rejected = decision.get("rejected_alternatives") or []
-        if rejected:
-            st.markdown(
-                '<div class="gs-eyebrow" style="margin: 1.6rem 0 0.5rem 0;">'
-                'Rejected alternatives</div>',
-                unsafe_allow_html=True,
-            )
-            st.dataframe(pd.DataFrame(rejected), use_container_width=True, hide_index=True)
-
-    # --- Carbon waterfall --------------------------------------------------
-    st.markdown(
-        textwrap.dedent("""
-        <div class="gs-section" style="margin-top: 2.4rem;">
-            <div>
-                <div class="gs-eyebrow">Counterfactual breakdown</div>
-                <h2>Naive vs <em>honest</em> carbon savings</h2>
-            </div>
+    return textwrap.dedent(f"""
+    <div class="gs-kpis" style="margin-top: 0.4rem;">
+        <div class="gs-kpi">
+            <div class="gs-kpi-label">Pairs in window</div>
+            <div class="gs-kpi-value">{pairs_count:,}</div>
+            <div class="gs-kpi-sub">last 6 h of simulator activity</div>
         </div>
-        """).strip(),
-        unsafe_allow_html=True,
-    )
+        <div class="gs-kpi is-clean">
+            <div class="gs-kpi-label">Carbon avoided · cumulative</div>
+            <div class="gs-kpi-value">{fmt_g(saved_total)}</div>
+            <div class="gs-kpi-sub">GreenShift vs baseline LB</div>
+        </div>
+        <div class="gs-kpi">
+            <div class="gs-kpi-label">Avoidance rate</div>
+            <div class="gs-kpi-value">{win_rate:.0f}<span class="gs-kpi-unit">%</span></div>
+            <div class="gs-kpi-sub">of cumulative baseline footprint</div>
+        </div>
+        <div class="gs-kpi is-clean">
+            <div class="gs-kpi-label">Best single shift</div>
+            <div class="gs-kpi-value" style="font-size:1.4rem;">{best_str}</div>
+            <div class="gs-kpi-sub">largest gCO₂ delta in window</div>
+        </div>
+    </div>
+    """).strip()
 
-    _default_bench = Path(__file__).resolve().parent.parent / "benchmarks" / "results.csv"
-    benchmark_path = Path(os.getenv("GREENSHIFT_BENCH", str(_default_bench)))
-    labels = ["naive avg", "exec savings", "transfer cost", "cold-start cost", "honest total"]
-    measure = ["absolute", "relative", "relative", "relative", "total"]
-    illustrative = [1000, -250, 40, 10, 0]
-    chart_title = "gCO₂ per job · illustrative values"
 
-    if benchmark_path.exists():
-        df_bench = pd.read_csv(benchmark_path)
-        honest = df_bench[df_bench["mode"] == "honest"]
-        if not honest.empty and {"execution_carbon_g", "transfer_carbon_g", "coldstart_carbon_g"}.issubset(df_bench.columns):
-            naive_avg   = float(honest["naive_estimate_g"].astype(float).mean())
-            exec_avg    = float(honest["execution_carbon_g"].astype(float).mean())
-            transfer_avg = float(honest["transfer_carbon_g"].astype(float).mean())
-            coldstart_avg = float(honest["coldstart_carbon_g"].astype(float).mean())
-            honest_total = exec_avg + transfer_avg + coldstart_avg
-            values = [naive_avg, exec_avg - naive_avg, transfer_avg, coldstart_avg, 0]
-            chart_title = f"gCO₂ per job · {naive_avg:.0f}g → {honest_total:.0f}g"
-        else:
-            st.warning("Benchmark CSV există dar lipsesc coloanele de componente. Rulează din nou `python scripts/run_benchmark.py`.")
-            values = illustrative
-    else:
-        st.info(
-            "Run `python scripts/run_benchmark.py` to populate "
-            "`benchmarks/results.csv`. Showing illustrative values until then."
+def _audit_timeline_fig(pairs: list[dict]) -> go.Figure:
+    """Brushable timeline: x = decided_at, y = saved_g, marker size + color encode delta."""
+    if not pairs:
+        return go.Figure()
+    rows = []
+    for p in pairs:
+        decided = p.get("decided_at") or ""
+        try:
+            dt = datetime.fromisoformat(decided.replace("Z", "+00:00"))
+        except (ValueError, TypeError):
+            continue
+        saved = float(p.get("saved_g") or 0.0)
+        rows.append({
+            "decided_at": dt,
+            "saved_g": saved,
+            "abs_saved": abs(saved),
+            "base_id": p.get("base_id") or "",
+            "src": p.get("baseline_region") or "—",
+            "dst": p.get("greenshift_region") or "—",
+            "curtail": bool(p.get("curtailment")),
+            "neg_price": bool(p.get("negative_price")),
+        })
+    if not rows:
+        return go.Figure()
+    df = pd.DataFrame(rows).sort_values("decided_at")
+    colors = ["#16a34a" if v > 0 else ("#dc2626" if v < 0 else "#94a3b8")
+              for v in df["saved_g"]]
+    sizes = (df["abs_saved"].clip(lower=20) ** 0.5).clip(lower=6, upper=28)
+    hover = [
+        f"<b>{r.src} → {r.dst}</b><br>saved {r.saved_g:+,.0f} g<br>"
+        f"{r.decided_at.strftime('%H:%M:%S')}<br>"
+        f"{'⚡ curtailment ' if r.curtail else ''}"
+        f"{'💸 neg-price' if r.neg_price else ''}"
+        for r in df.itertuples()
+    ]
+    fig = go.Figure(
+        go.Scatter(
+            x=df["decided_at"], y=df["saved_g"],
+            mode="markers",
+            marker={
+                "color": colors, "size": sizes,
+                "line": {"color": "rgba(15,23,42,0.35)", "width": 1},
+                "opacity": 0.85,
+            },
+            customdata=df["base_id"],
+            text=hover, hovertemplate="%{text}<extra></extra>",
         )
-        values = illustrative
+    )
+    fig.add_hline(y=0, line={"color": "#cbd5e1", "width": 1, "dash": "dot"})
+    fig.update_layout(
+        paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+        font={"family": "JetBrains Mono, monospace", "color": "#475569", "size": 11},
+        xaxis={"gridcolor": "#eef1f5", "linecolor": "#cbd5e1", "title": ""},
+        yaxis={"gridcolor": "#eef1f5", "linecolor": "#cbd5e1", "title": "gCO₂ saved"},
+        margin={"t": 10, "b": 30, "l": 50, "r": 10},
+        height=220, showlegend=False, dragmode="select",
+        clickmode="event+select",
+    )
+    return fig
 
+
+def _audit_pair_waterfall(pair: dict) -> go.Figure:
+    """Per-pair waterfall built from baseline_g / greenshift_g / overheads.
+
+    Math lives in ``dashboard/_audit_math.pair_waterfall_buckets`` so it can
+    be unit-tested without importing this Streamlit module.
+    """
+    b = pair_waterfall_buckets(pair)
     fig = go.Figure(
         go.Waterfall(
-            name="carbon",
             orientation="v",
-            measure=measure,
-            x=labels,
-            y=values,
-            textfont={"family": "JetBrains Mono, monospace", "size": 12, "color": "#0f172a"},
+            measure=b["measures"], x=b["labels"], y=b["values"],
+            text=[f"{v:+,.1f}" for v in b["values"]],
+            textposition="outside",
+            textfont={"family": "JetBrains Mono, monospace", "size": 12,
+                      "color": "#0f172a"},
             connector={"line": {"color": "#cbd5e1", "width": 1, "dash": "dot"}},
             increasing={"marker": {"color": "#f87171"}},
             decreasing={"marker": {"color": "#84cc16"}},
             totals={"marker": {"color": "#38bdf8"}},
         )
     )
+    saved = b["info"]["saved_g"]
+    net_saved = b["info"]["net_saved_g"]
     fig.update_layout(
-        paper_bgcolor="rgba(0,0,0,0)",
-        plot_bgcolor="rgba(0,0,0,0)",
+        paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+        font={"family": "JetBrains Mono, monospace", "color": "#475569"},
+        title={"text": f"gCO₂ flow · job saving {saved:+,.0f} g · net of overhead {net_saved:+,.0f} g",
+               "font": {"family": "Bricolage Grotesque, sans-serif",
+                        "size": 16, "color": "#0f172a"}},
+        xaxis={"gridcolor": "#eef1f5", "linecolor": "#cbd5e1"},
+        yaxis={"gridcolor": "#eef1f5", "linecolor": "#cbd5e1",
+               "title": "gCO₂"},
+        showlegend=False, margin={"t": 50, "b": 40, "l": 50, "r": 20},
+        height=320,
+    )
+    return fig
+
+
+def _audit_rejected_fig(decision: dict) -> go.Figure | None:
+    """Sort all candidates (winner + rejected) by carbon and bar-chart them."""
+    rejected = decision.get("rejected_alternatives") or []
+    winner = decision.get("region") or "—"
+    winner_carbon = (decision.get("components") or {}).get("total_carbon_g")
+    if winner_carbon is None:
+        winner_carbon = decision.get("naive_estimate_g", 0.0) - decision.get(
+            "honest_savings_g", 0.0)
+    rows = [{"option": f"WINNER · {winner}", "carbon_g": float(winner_carbon or 0),
+             "reason": "selected", "is_winner": True}]
+    for r in rejected:
+        rows.append({
+            "option": r.get("option") or "—",
+            "carbon_g": float(r.get("carbon_g") or 0),
+            "reason": r.get("reason") or "—",
+            "is_winner": False,
+        })
+    if len(rows) < 2:
+        return None
+    df = pd.DataFrame(rows).sort_values("carbon_g")
+    colors = ["#16a34a" if w else "#cbd5e1" for w in df["is_winner"]]
+    fig = go.Figure(
+        go.Bar(
+            orientation="h", x=df["carbon_g"], y=df["option"],
+            marker={"color": colors,
+                    "line": {"color": "rgba(15,23,42,0.25)", "width": 1}},
+            text=[f"{v:,.0f} g" for v in df["carbon_g"]],
+            textposition="outside",
+            customdata=df["reason"],
+            hovertemplate="<b>%{y}</b><br>%{x:,.0f} gCO₂<br>%{customdata}<extra></extra>",
+        )
+    )
+    fig.update_layout(
+        paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+        font={"family": "JetBrains Mono, monospace", "color": "#475569",
+              "size": 11},
+        xaxis={"gridcolor": "#eef1f5", "linecolor": "#cbd5e1",
+               "title": "gCO₂ per job"},
+        yaxis={"gridcolor": "rgba(0,0,0,0)", "linecolor": "rgba(0,0,0,0)",
+               "automargin": True},
+        margin={"t": 10, "b": 40, "l": 10, "r": 60},
+        showlegend=False, height=max(180, 60 + 30 * len(df)),
+    )
+    return fig
+
+
+def _audit_hour_region_heatmap(pairs: list[dict]) -> go.Figure | None:
+    """Hour-of-day × greenshift_region heatmap of avg savings.
+
+    Surfaces "schedule batch jobs at 14:00 UTC for max savings on US-CAL"
+    patterns at a glance.
+    """
+    if not pairs:
+        return None
+    rows = []
+    for p in pairs:
+        decided = p.get("decided_at") or ""
+        try:
+            dt = datetime.fromisoformat(decided.replace("Z", "+00:00"))
+        except (ValueError, TypeError):
+            continue
+        rows.append({
+            "hour": dt.hour, "region": p.get("greenshift_region") or "—",
+            "saved_g": float(p.get("saved_g") or 0.0),
+        })
+    if not rows:
+        return None
+    df = pd.DataFrame(rows)
+    pivot = (
+        df.groupby(["region", "hour"])["saved_g"].mean().unstack(fill_value=0)
+        .reindex(columns=range(24), fill_value=0)
+    )
+    if pivot.empty:
+        return None
+    fig = go.Figure(
+        go.Heatmap(
+            z=pivot.values, x=list(range(24)), y=list(pivot.index),
+            colorscale=[[0, "#fef3c7"], [0.4, "#bbf7d0"], [1.0, "#16a34a"]],
+            colorbar={"title": "avg g saved", "thickness": 12,
+                      "tickfont": {"family": "JetBrains Mono, monospace",
+                                   "size": 10, "color": "#475569"}},
+            hovertemplate="%{y} at %{x:02d}:00 UTC<br>avg saved %{z:,.0f} g<extra></extra>",
+        )
+    )
+    fig.update_layout(
+        paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+        font={"family": "JetBrains Mono, monospace", "color": "#475569",
+              "size": 11},
+        xaxis={"title": "hour of day (UTC)", "dtick": 2,
+               "linecolor": "#cbd5e1"},
+        yaxis={"title": "GreenShift destination",
+               "linecolor": "#cbd5e1", "automargin": True},
+        margin={"t": 10, "b": 40, "l": 60, "r": 10},
+        height=max(220, 40 + 28 * len(pivot)),
+    )
+    return fig
+
+
+def _audit_bench_waterfall(csv_path: Path) -> tuple[go.Figure, dict]:
+    """Aggregate benchmarks/results.csv into a 4-bucket waterfall.
+
+    Math lives in ``dashboard/_audit_math.bench_waterfall_buckets``.
+    Returns ``(fig, info)`` where ``info`` carries the job count and bucket
+    totals so the caption can render "computed from N jobs · …".
+    """
+    b = bench_waterfall_buckets(csv_path)
+    info = b["info"]
+
+    fig = go.Figure(go.Waterfall(
+        orientation="v",
+        measure=b["measures"], x=b["labels"], y=b["values"],
+        text=[f"{v:+,.0f}" for v in b["values"]],
+        textposition="outside",
+        textfont={"family": "JetBrains Mono, monospace", "size": 12,
+                  "color": "#0f172a"},
+        connector={"line": {"color": "#cbd5e1", "width": 1, "dash": "dot"}},
+        increasing={"marker": {"color": "#f87171"}},
+        decreasing={"marker": {"color": "#84cc16"}},
+        totals={"marker": {"color": "#38bdf8"}},
+    ))
+    fig.update_layout(
+        paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
         font={"family": "JetBrains Mono, monospace", "color": "#475569"},
         title={
-            "text": chart_title,
-            "font": {"family": "Bricolage Grotesque, sans-serif", "size": 18, "color": "#0f172a"},
+            "text": f"Cumulative gCO₂ across {info['job_count']} bench jobs · "
+                    f"{info['naive_total']:,.0f} → {info['honest_total']:,.0f} g",
+            "font": {"family": "Bricolage Grotesque, sans-serif",
+                     "size": 16, "color": "#0f172a"},
         },
-        xaxis={"gridcolor": "#e2e8f0", "linecolor": "#cbd5e1"},
-        yaxis={"gridcolor": "#e2e8f0", "linecolor": "#cbd5e1", "title": "gCO₂"},
-        showlegend=False,
-        margin={"t": 60, "b": 50, "l": 50, "r": 30},
+        xaxis={"gridcolor": "#eef1f5", "linecolor": "#cbd5e1"},
+        yaxis={"gridcolor": "#eef1f5", "linecolor": "#cbd5e1",
+               "title": "gCO₂"},
+        showlegend=False, margin={"t": 60, "b": 40, "l": 50, "r": 20},
+        height=360,
     )
-    st.plotly_chart(fig, use_container_width=True)
+    return fig, info
+
+
+with tab_audit:
+    st.markdown(
+        textwrap.dedent("""
+        <div class="gs-section">
+            <div>
+                <div class="gs-eyebrow">Audit · live decision log</div>
+                <h2>Click any pair to <em>inspect</em> its decision</h2>
+            </div>
+            <div class="gs-status">
+                <span class="gs-pulse"
+                      style="background:var(--acc-clean);box-shadow:0 0 12px var(--acc-clean);"></span>
+                <span>SOURCE · /simulation/pairs</span>
+            </div>
+        </div>
+        """).strip(),
+        unsafe_allow_html=True,
+    )
+
+    audit_pairs_payload = fetch_simulation_pairs(hours=6, limit=300) or {}
+    audit_pairs: list[dict] = (audit_pairs_payload.get("pairs") or [])
+    audit_summary: dict = (audit_pairs_payload.get("summary") or {})
+
+    # ---- Live KPI strip ---------------------------------------------------
+    if audit_summary:
+        st.markdown(
+            _audit_kpi_html(audit_summary, len(audit_pairs)),
+            unsafe_allow_html=True,
+        )
+    else:
+        st.info(
+            "Simulator hasn't produced pairs yet. Start it from the **Simulation** "
+            "tab (or `docker compose --profile simulator up simulator`) and the "
+            "audit log will populate within ~10 s."
+        )
+
+    # ---- Pair timeline (clickable) + selectbox fallback -------------------
+    if audit_pairs:
+        st.markdown(
+            '<div class="gs-eyebrow" style="margin: 1.4rem 0 0.4rem 0;">'
+            'Decision timeline · click a dot to audit it</div>',
+            unsafe_allow_html=True,
+        )
+        timeline_fig = _audit_timeline_fig(audit_pairs)
+        timeline_event = st.plotly_chart(
+            timeline_fig,
+            use_container_width=True,
+            on_select="rerun",
+            selection_mode=("points",),
+            key="audit_timeline",
+        )
+        clicked_base_id: str | None = None
+        try:
+            sel_pts = (timeline_event.selection or {}).get("points") or []
+            if sel_pts:
+                clicked_base_id = sel_pts[0].get("customdata")
+        except (AttributeError, KeyError, TypeError):
+            clicked_base_id = None
+
+        pair_labels: list[str] = []
+        pair_by_label: dict[str, dict] = {}
+        for p in audit_pairs[:80]:
+            saved = float(p.get("saved_g") or 0.0)
+            decided = (p.get("decided_at") or "")[11:19]
+            label = (
+                f"{decided} · {p.get('baseline_region','—')} → "
+                f"{p.get('greenshift_region','—')} · saved {saved:+,.0f} g"
+            )
+            pair_labels.append(label)
+            pair_by_label[label] = p
+
+        # Click-vs-selectbox priority: if the user just clicked a NEW timeline
+        # dot (one we haven't already propagated), overwrite the selectbox's
+        # session-state value so the click wins. Otherwise the selectbox
+        # value (which the user may have manually changed) is the source of
+        # truth — Streamlit otherwise honors session_state over `index`.
+        if clicked_base_id and clicked_base_id != st.session_state.get(
+            "audit_last_click_id"
+        ):
+            for i, p in enumerate(audit_pairs[:80]):
+                if p.get("base_id") == clicked_base_id:
+                    st.session_state["audit_pair_select"] = pair_labels[i]
+                    break
+            st.session_state["audit_last_click_id"] = clicked_base_id
+
+        chosen_label = st.selectbox(
+            "Selected pair",
+            options=pair_labels,
+            key="audit_pair_select",
+        )
+        selected_pair = pair_by_label.get(chosen_label) or audit_pairs[0]
+    else:
+        selected_pair = None
+
+    # ---- Selected-pair audit (trace + waterfall + rejected) ---------------
+    if selected_pair:
+        st.markdown(
+            '<div class="gs-eyebrow" style="margin: 1.6rem 0 0.4rem 0;">'
+            'Decision audit</div>',
+            unsafe_allow_html=True,
+        )
+        col_a, col_b, col_c, col_d, col_e = st.columns(5)
+        col_a.metric(
+            "Source (baseline)",
+            selected_pair.get("baseline_region") or "—",
+        )
+        col_b.metric(
+            "Destination (GS)",
+            selected_pair.get("greenshift_region") or "—",
+        )
+        col_c.metric(
+            "Baseline carbon",
+            f"{float(selected_pair.get('baseline_g') or 0):,.0f} g",
+        )
+        col_d.metric(
+            "GreenShift carbon",
+            f"{float(selected_pair.get('greenshift_g') or 0):,.0f} g",
+        )
+        saved_g = float(selected_pair.get("saved_g") or 0.0)
+        col_e.metric(
+            "Saved",
+            f"{saved_g:+,.0f} g",
+            delta=f"{(saved_g/max(1,float(selected_pair.get('baseline_g') or 1)))*100:+.0f}%",
+        )
+
+        flag_chips = []
+        if selected_pair.get("curtailment"):
+            flag_chips.append("⚡ CURTAILMENT")
+        if selected_pair.get("negative_price"):
+            flag_chips.append("💸 NEG-PRICE")
+        if flag_chips:
+            st.markdown(
+                "<div style='margin: 0.4rem 0 0.8rem 0; "
+                "font-family: var(--mono); font-size: 0.74rem; "
+                "letter-spacing: 0.14em; color: var(--acc-clean);'>"
+                + " &nbsp; ".join(flag_chips) + "</div>",
+                unsafe_allow_html=True,
+            )
+
+        wf_col, alt_col = st.columns([3, 2])
+        with wf_col:
+            st.plotly_chart(
+                _audit_pair_waterfall(selected_pair),
+                use_container_width=True, key="audit_pair_wf",
+            )
+        with alt_col:
+            # Rejected alternatives — look up the SELECTED pair's GreenShift
+            # decision in /decisions. The orchestrator files each simulator
+            # pair as two decisions tagged `<base_id>-gs` and `<base_id>-base`;
+            # the `-gs` row is the carbon-aware decision and the one carrying
+            # the optimizer's rejected_alternatives. We fetch a larger window
+            # and match client-side because /decisions doesn't yet filter by
+            # job_id prefix.
+            sel_base_id = selected_pair.get("base_id") or ""
+            # The simulator emits TWO decisions per pair (`-gs` and `-base`),
+            # and the audit timeline holds up to 300 pairs (~6 h of activity).
+            # Pull a generous window so even pairs at the far end of the
+            # timeline can resolve to their actual rejected-alternatives row.
+            recent_decisions = fetch_decisions(limit=800)
+            target_job_id = f"{sel_base_id}-gs"
+            decision = next(
+                (d for d in recent_decisions if d.get("job_id") == target_job_id),
+                None,
+            )
+            # Fall back to most recent so the column is never empty.
+            if decision is None and recent_decisions:
+                decision = recent_decisions[0]
+            if decision:
+                fig_alts = _audit_rejected_fig(decision)
+                tag = ("matched" if decision.get("job_id") == target_job_id
+                       else "fallback · most recent")
+                if fig_alts is not None:
+                    st.markdown(
+                        f"<div style='font-family: var(--mono); "
+                        f"font-size: 0.7rem; letter-spacing: 0.14em; "
+                        f"text-transform: uppercase; color: var(--text-3); "
+                        f"margin-bottom: 0.3rem;'>Rejected alternatives · "
+                        f"<span style='color:var(--acc-clean)'>{tag}</span></div>",
+                        unsafe_allow_html=True,
+                    )
+                    st.plotly_chart(
+                        fig_alts, use_container_width=True,
+                        key="audit_alt_chart",
+                    )
+                else:
+                    st.caption(
+                        "No rejected alternatives recorded for this decision."
+                    )
+            else:
+                st.caption("No /decisions rows yet — POST a job to /jobs to populate.")
+
+        # Pipeline-overhead detail — small but it's the kind of thing a
+        # skeptical auditor wants to see ("yes, the LLM call is in the books").
+        gs_pipe = (selected_pair.get("greenshift_pipeline") or {})
+        gs_overhead = float(gs_pipe.get("total_co2_g") or 0.0)
+        gs_dur = float(gs_pipe.get("total_duration_ms") or 0.0)
+        if gs_pipe:
+            st.caption(
+                f"GreenShift compute overhead: {gs_overhead:.4f} gCO₂ · "
+                f"{gs_dur:.1f} ms across "
+                f"{len(gs_pipe.get('stages') or [])} stages "
+                f"(host intensity {gs_pipe.get('host_intensity_g_per_kwh', 0):.0f} g/kWh)"
+            )
+
+    # ---- Hour × region heatmap of avg savings -----------------------------
+    if audit_pairs:
+        st.markdown(
+            textwrap.dedent("""
+            <div class="gs-section" style="margin-top: 2.0rem;">
+                <div>
+                    <div class="gs-eyebrow">When does GreenShift save the most?</div>
+                    <h2>Hour-of-day × <em>destination region</em></h2>
+                </div>
+            </div>
+            """).strip(),
+            unsafe_allow_html=True,
+        )
+        heatmap_fig = _audit_hour_region_heatmap(audit_pairs)
+        if heatmap_fig is not None:
+            st.plotly_chart(heatmap_fig, use_container_width=True,
+                            key="audit_heatmap")
+            st.caption(
+                "Each cell is the average gCO₂ saved when GreenShift routes a "
+                "job to that region during that hour. Brighter green = more "
+                "savings — these are the (region, hour) windows where running "
+                "non-urgent batch work pays off the most."
+            )
+
+    # ---- Aggregated benchmark waterfall (real CSV) ------------------------
+    st.markdown(
+        textwrap.dedent("""
+        <div class="gs-section" style="margin-top: 2.4rem;">
+            <div>
+                <div class="gs-eyebrow">Counterfactual breakdown · benchmark CSV</div>
+                <h2>Naive vs <em>honest</em> · cumulative</h2>
+            </div>
+        </div>
+        """).strip(),
+        unsafe_allow_html=True,
+    )
+    # Allow overriding the CSV via env var so the benchmark profile can drop
+    # results into a custom location and the dashboard still finds them.
+    _default_bench = Path(__file__).resolve().parent.parent / "benchmarks" / "results.csv"
+    benchmark_path = Path(os.getenv("GREENSHIFT_BENCH", str(_default_bench)))
+    if benchmark_path.exists() and benchmark_path.stat().st_size > 0:
+        try:
+            bench_fig, bench_info = _audit_bench_waterfall(benchmark_path)
+            st.plotly_chart(bench_fig, use_container_width=True,
+                            key="audit_bench_wf")
+            st.caption(
+                f"Source: {benchmark_path.name} · {bench_info['job_count']} jobs · "
+                f"{bench_info['saved_total']:,.0f} g cumulative savings "
+                f"({bench_info['saved_curtail']:,.0f} g from curtailment moments). "
+                "Re-run with `docker compose --profile benchmark up benchmark`."
+            )
+        except (ValueError, KeyError, pd.errors.EmptyDataError) as exc:
+            st.warning(f"Could not parse `{benchmark_path}`: {exc}")
+    else:
+        st.info(
+            "`benchmarks/results.csv` is empty. Run "
+            "`docker compose --profile benchmark up benchmark` "
+            "(or `python scripts/run_benchmark.py`) to populate it."
+        )
