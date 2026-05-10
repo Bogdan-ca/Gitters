@@ -46,7 +46,7 @@ SUSTAIN_TIMEOUT = 12.0  # /sustainability is the heavy one
 # One quick retry on transient timeouts/connection drops. Anything past
 # the second attempt is a real outage — fall through to the disk cache.
 HTTP_RETRY_DELAY = 0.4
-TEAMS = ["platform", "research", "data", "ml"]
+TEAMS = ["acme-research", "acme-platform"]
 
 # Per-key staleness in seconds. Populated by ``fetch_*`` when serving from
 # the on-disk fallback cache; ``None`` (or absent) means the data we just
