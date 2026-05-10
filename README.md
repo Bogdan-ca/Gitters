@@ -8,6 +8,117 @@ already decided. The dashboard runs the optimizer head-to-head against a
 carbon-blind baseline load balancer in real time — same jobs, same hydrated
 candidate pool, only the policy differs — so the savings claim is auditable.
 
+## One-pager — technical report
+
+**Problem.** Cloud workloads run wherever the load balancer pinned them —
+usually the data's home region. Two jobs of identical compute can emit
+10× different carbon depending on the grid mix and the hour they run.
+Existing carbon-aware schedulers either (a) pick the cleanest region
+naively (ignoring transfer/coldstart cost), (b) use grid *averages*
+instead of marginal intensity (the wrong number for a new kWh of load),
+or (c) wave LLMs at the problem and let probabilistic output drive
+scheduling decisions.
+
+**Approach.** GreenShift separates *deciding* from *narrating*. A pure,
+deterministic optimizer (`api/optimizer.py`, no I/O, no clock reads,
+115 unit tests pin the math) scores every (region, hour) candidate slot
+on the next 48 h horizon and picks the minimum. An LLM agent
+(`api/agent.py`, 8-provider chain + templated fallback) receives the
+chosen slot post-hoc and produces a string for the audit trail — it
+cannot mutate decisions, ever. The two halves meet only through the
+immutable `Decision` audit row.
+
+**Architecture (4 layers).**
+
+```
+┌─────────────────────────────────────────────────────────────────────┐
+│ Streamlit dashboard — 4 tabs (Simulation · Grid · Sustainability ·   │
+│ Audit). Live energy map, side-by-side cumulative-carbon timelines,   │
+│ per-job AI insight, decision waterfall.                              │
+└──────────────────────────────┬──────────────────────────────────────┘
+                               │ HTTP (polled w/ disk + DB cache)
+┌──────────────────────────────▼──────────────────────────────────────┐
+│ FastAPI gateway — 15 endpoints. /jobs (full pipeline), /live (20-zone │
+│ map snapshot), /sustainability (~40 signals/region), /simulation/*   │
+│ (baseline-vs-GreenShift twin runs), /agent/plan (LLM sandbox),       │
+│ /decisions, /budgets, /load.                                         │
+└──────────────────────────────┬──────────────────────────────────────┘
+                               │
+        ┌──────────────────────┼──────────────────────┐
+        ▼                      ▼                      ▼
+┌──────────────┐    ┌────────────────────┐    ┌──────────────────┐
+│  Optimizer   │    │  Adapter pipeline   │    │  LLM agent chain │
+│  (pure func) │    │  43 sources, prio-  │    │  Gemini → Groq → │
+│  marginal CI │    │  ordered, silent-   │    │  Cerebras → … →  │
+│  + transfer  │    │  skip on failure    │    │  templated FB    │
+│  + renew     │    │  (Electricity Maps, │    │  (post-hoc only, │
+│  discount +  │    │  ENTSO-E, NESO,     │    │  cannot mutate   │
+│  neg-price   │    │  Energinet, EIA,    │    │  decisions)      │
+│  short-circ. │    │  WRI, Ember, Boa-   │    └──────────────────┘
+└──────────────┘    │  vizta, Open-Meteo, │
+                    │  AWS, Hetzner …)    │
+                    └─────────┬───────────┘
+                              ▼
+                    ┌─────────────────────┐
+                    │ greenshift.db       │
+                    │ TTL kv cache,       │
+                    │ decisions, budgets, │
+                    │ /sustainability     │
+                    │ snapshot (1h TTL)   │
+                    └─────────────────────┘
+```
+
+**Honest accounting (the load-bearing differentiator).** GreenShift
+refuses four common ways carbon-aware schedulers lie to themselves:
+
+1. **Marginal over average.** When `fossil_pct > 20`, the new kWh is
+   priced at the IEA gas-on-margin proxy (490 g/kWh), not the grid
+   average. New load runs on the marginal generator.
+2. **Renewable share is a 30 % discount, not 100 %.** Wind+solar
+   dominating the local mix is not a certified clean kWh; the
+   interconnector may still have fossil on margin.
+3. **Cross-region jobs pay transfer + coldstart.** Moving 50 GB of
+   data and warming a target region's image pull costs real grams.
+   Both are scored.
+4. **Pipeline overhead is reported, not hidden.** Every `Decision`
+   carries an `overhead` ledger (LLM Wh + adapter HTTP + scoring +
+   DB writes). The simulator's net-savings number subtracts it. If
+   the LLM ever costs more than its scheduling delivers, you see it.
+
+**Resilience.** Every adapter silent-skips on missing creds or upstream
+failure; the optimizer never sees which sources contributed which
+fields. The LLM chain walks 8 providers and falls through to a
+deterministic template if all fail. The dashboard caches every
+endpoint to disk + DB so a cold restart paints from the last known-good
+snapshot rather than going blank. The decision pipeline is built so a
+job is *never* refused for upstream flakiness.
+
+**Measured behaviour.** With the simulator firing twin jobs (one
+baseline-pinned, one GreenShift-routed) the dashboard plots cumulative
+carbon side-by-side. Typical observed savings on a mixed EU+NA fleet
+hover at 30–55 % (varies by hour-of-day and zone availability), net of
+pipeline overhead. The benchmark runner (`scripts/run_benchmark.py`)
+writes a CSV that the audit-tab waterfall renders into a four-bar
+breakdown: naive total → region-shift savings → curtailment-bonus
+savings → GreenShift total.
+
+**Limitations.** Free-tier Hugging Face egress is slow enough that
+`/sustainability` cold-cache calls can run 60 s+ on first hit (DB cache
+mitigates this on restart). Some adapters (EM free tier, several
+EIA/ENTSO-E datasets) require API keys; without them the regions in
+question fall back to country-level annual averages. The agent is
+exercised on a per-decision basis but doesn't yet feed back into the
+optimizer (no closed-loop learning by design — that's the LLM-can't-
+mutate-decisions principle).
+
+**Repo navigation.** Code under `api/`, dashboard under `dashboard/`,
+docs under `docs/`. Detailed mechanics in
+[`docs/optimizer.md`](docs/optimizer.md),
+[`docs/architecture.md`](docs/architecture.md),
+[`docs/adapters.md`](docs/adapters.md),
+[`docs/agent.md`](docs/agent.md). Tests run with
+`pytest` (128 currently, all green).
+
 ## What's in the box
 
 - **FastAPI backend** (`api/`) — 15 HTTP endpoints. `POST /jobs` runs the
