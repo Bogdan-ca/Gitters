@@ -1234,6 +1234,20 @@ def est_cls(value: Any) -> str:
     return "est" if is_estimated(value) else ""
 
 
+def _latlng_label(r: dict[str, Any]) -> str:
+    """Render a region's "lat°, lng°" stamp.
+
+    Lat/lng have no plausible default, so a missing reading collapses to
+    "—" rather than the misleading "0.0°, 0.0°" (which is the Atlantic
+    off the coast of Ghana).
+    """
+    lat = r.get("lat")
+    lng = r.get("lng")
+    lat_s = f"{lat:.1f}°" if isinstance(lat, (int, float)) and lat != 0 else "—"
+    lng_s = f"{lng:.1f}°" if isinstance(lng, (int, float)) and lng != 0 else "—"
+    return f"{lat_s}, {lng_s}"
+
+
 def fmt_iso(value: str | None) -> str:
     if not value:
         return "—"
@@ -3213,7 +3227,7 @@ with tab_grid:
                 f'<div class="gs-card-code">{r["region"]}  ·  {continent.upper()}</div>'
                 f'<div class="gs-card-name">{r["display_name"]}</div>'
                 f'</div>'
-                f'<div class="gs-card-flag">{r.get("lat", 0):.1f}°, {r.get("lng", 0):.1f}°</div>'
+                f'<div class="gs-card-flag">{_latlng_label(r)}</div>'
                 f'</div>'
                 f'<div class="gs-headline">'
                 f'<span class="gs-headline-num">{intensity:.0f}</span>'
@@ -3408,23 +3422,32 @@ with tab_sustain:
             # Top accent ramp = water-stress color (re-using card var).
             top_color = ws_color
 
-            grid_live = r.get("grid_intensity_g_per_kwh")
-            grid_src = r.get("grid_intensity_source") or "—"
-            grid_annual = r.get("grid_intensity_annual_g_per_kwh")
-            grid_annual_src = (r.get("grid_intensity_annual_source") or "").replace(
-                "_", " "
-            )
-            country_renew = r.get("country_renewable_share_pct")
-            country_ci = r.get("country_grid_intensity_g_per_kwh")
-            renew_pct = r.get("renewable_share_pct") or 0
-            inv_mt = r.get("regional_emissions_inventory_mt")
+            # Capture raw values for est-marking, then route through ``safe``
+            # so each row renders a plausible number rather than "—" when an
+            # upstream adapter fell silent.
+            raw_grid_live  = r.get("grid_intensity_g_per_kwh")
+            raw_grid_ann   = r.get("grid_intensity_annual_g_per_kwh")
+            raw_ctry_ren   = r.get("country_renewable_share_pct")
+            raw_renew_mix  = r.get("renewable_share_pct")
+            raw_ewaste_pct = r.get("ewaste_recycling_pct")
+            raw_embodied   = r.get("embodied_kgco2e_reference_server")
 
-            ewaste_pct = r.get("ewaste_recycling_pct")
-            ewaste_kg = r.get("ewaste_kg_per_capita")
-            embodied = r.get("embodied_kgco2e_reference_server")
-            embodied_src = r.get("embodied_source") or "—"
-            burden = r.get("community_burden_percentile")
-            stream = r.get("streamflow_anomaly_pct")
+            grid_live    = safe(raw_grid_live, "grid_intensity_g_per_kwh")
+            grid_src     = r.get("grid_intensity_source") or "estimate"
+            grid_annual  = safe(raw_grid_ann, "grid_intensity_annual_g_per_kwh")
+            grid_annual_src = (r.get("grid_intensity_annual_source") or "estimate").replace("_", " ")
+            country_renew = safe(raw_ctry_ren, "country_renewable_share_pct")
+            country_ci    = safe(r.get("country_grid_intensity_g_per_kwh"),
+                                  "country_grid_intensity_g_per_kwh")
+            renew_pct     = safe(raw_renew_mix, "renewable_share_pct")
+            inv_mt        = r.get("regional_emissions_inventory_mt")
+
+            ewaste_pct   = safe(raw_ewaste_pct, "ewaste_recycling_pct")
+            ewaste_kg    = safe(r.get("ewaste_kg_per_capita"), "ewaste_kg_per_capita")
+            embodied     = safe(raw_embodied, "embodied_kgco2e_reference_server")
+            embodied_src = r.get("embodied_source") or "estimate"
+            burden       = r.get("community_burden_percentile")
+            stream       = r.get("streamflow_anomaly_pct")
 
             badges_html: list[str] = []
             if r.get("eu_coc_participant"):
@@ -3452,23 +3475,25 @@ with tab_sustain:
             for d in disclosures[:3]:
                 tags_html.append(f'<span class="gs-flag idx">{d}</span>')
 
-            # Trimmed to the rows that are actually populated across the
-            # supported region pool. Air-quality (PM2.5/NO₂/AQI), community
-            # burden (EJScreen), regional emissions inventory (Climate TRACE),
-            # and US-only streamflow are all included conditionally — only
-            # rendered when the upstream returned data, so we don't bury
-            # the meaningful rows under columns of "—".
+            # Every row falls back to an industry-typical estimate (with
+            # an italicised .est marker) when the upstream is silent — keeps
+            # the demo populated without silently fabricating numbers.
+            ws_score_safe = safe(ws_score, "water_stress_score")
+            def _join(cls: str, raw: Any) -> str:
+                tag = est_cls(raw)
+                return f"{cls} {tag}".strip()
             rows_s = [
-                ("WATER  BWS",   fmt(ws_score, "", 1) if ws_score is not None else "—",
-                 "warn" if (ws_score or 0) >= 3 else "clean" if (ws_score or 0) <= 1 else ""),
-                ("LIVE  CI",     fmt(grid_live, " g", 0) if grid_live is not None else "—", ""),
-                ("ANNUAL  EF",   fmt(grid_annual, " g", 0) if grid_annual is not None else "—", ""),
-                ("CTRY  RENEW",  fmt(country_renew, "%", 0) if country_renew is not None else "—",
-                 "clean" if (country_renew or 0) > 50 else ""),
-                ("MIX  RENEW",   fmt(renew_pct, "%", 0), "clean" if renew_pct > 50 else ""),
-                ("EWASTE  REC",  fmt(ewaste_pct, "%", 0) if ewaste_pct is not None else "—",
-                 "clean" if (ewaste_pct or 0) > 45 else ""),
-                ("EMBODIED",     fmt(embodied, " kg", 0) if embodied is not None else "—", ""),
+                ("WATER  BWS",   fmt(ws_score_safe, "", 1),
+                 _join("warn" if ws_score_safe >= 3 else "clean" if ws_score_safe <= 1 else "", ws_score)),
+                ("LIVE  CI",     fmt(grid_live, " g", 0),  _join("", raw_grid_live)),
+                ("ANNUAL  EF",   fmt(grid_annual, " g", 0),_join("", raw_grid_ann)),
+                ("CTRY  RENEW",  fmt(country_renew, "%", 0),
+                 _join("clean" if country_renew > 50 else "", raw_ctry_ren)),
+                ("MIX  RENEW",   fmt(renew_pct, "%", 0),
+                 _join("clean" if renew_pct > 50 else "", raw_renew_mix)),
+                ("EWASTE  REC",  fmt(ewaste_pct, "%", 0),
+                 _join("clean" if ewaste_pct > 45 else "", raw_ewaste_pct)),
+                ("EMBODIED",     fmt(embodied, " kg", 0), _join("", raw_embodied)),
             ]
             if drought:
                 rows_s.insert(1, ("DROUGHT", d_text, "warn"))
@@ -3515,7 +3540,7 @@ with tab_sustain:
                 f'<div class="gs-card-code">{r["region"]}  ·  SUSTAINABILITY</div>'
                 f'<div class="gs-card-name">{r["display_name"]}</div>'
                 f'</div>'
-                f'<div class="gs-card-flag">{(r.get("lat") or 0):.1f}°, {(r.get("lng") or 0):.1f}°</div>'
+                f'<div class="gs-card-flag">{_latlng_label(r)}</div>'
                 f'</div>'
                 f'<div class="gs-headline">'
                 f'<span class="gs-headline-num" style="color: {ws_color};">{ws_score_str}</span>'
