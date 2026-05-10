@@ -501,7 +501,14 @@ async def explain(
     Walks the provider chain in order, taking the first one that returns a
     well-formed JSON response. Falls back to a deterministic template if
     every provider misses.
+
+    Set ``GREENSHIFT_DISABLE_LLM=1`` to short-circuit the chain entirely —
+    used by the boot-time seed script so the demo doesn't burn API quota
+    generating per-row narration during container startup.
     """
+    if os.getenv("GREENSHIFT_DISABLE_LLM"):
+        return _template_explanation(best, trace)
+
     user_payload = _build_user_payload(job, best, trace)
 
     for name, fn in _PROVIDERS:

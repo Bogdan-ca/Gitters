@@ -11,8 +11,9 @@ mkdir -p "$(dirname "$GREENSHIFT_DB")" || true
 echo "[start] init_db"
 python scripts/init_db.py
 
-echo "[start] seed_decisions (best-effort)"
-python scripts/seed_decisions.py --pairs 200 || echo "[start] seed_decisions failed — continuing"
+echo "[start] seed_decisions (best-effort, LLM-disabled to avoid boot-time API spend)"
+GREENSHIFT_DISABLE_LLM=1 python scripts/seed_decisions.py --pairs 200 \
+  || echo "[start] seed_decisions failed — continuing"
 
 echo "[start] uvicorn :8000 (background)"
 uvicorn api.main:app --host 127.0.0.1 --port 8000 --log-level warning &

@@ -79,33 +79,41 @@ def _strip_suffix(job_id: str) -> tuple[str, str]:
     return job_id, "other"
 
 
-async def _recent_decisions(hours: int) -> list[Decision]:
+async def _recent_decisions(hours: int) -> list[tuple[Decision, str]]:
+    """Return ``(Decision, decided_at_iso)`` rows so callers can attach the
+    real wall-clock time the decision was committed (vs the *future* slot
+    start time on the Decision payload)."""
     since = datetime.now(timezone.utc) - timedelta(hours=hours)
     sql = (
-        "SELECT payload FROM decisions WHERE decided_at >= ? "
+        "SELECT payload, decided_at FROM decisions WHERE decided_at >= ? "
         "ORDER BY decided_at DESC LIMIT 2000"
     )
     async with connect() as conn:
         cur = await conn.execute(sql, (since.isoformat(),))
         rows = await cur.fetchall()
-    return [Decision.model_validate_json(row["payload"]) for row in rows]
+    return [
+        (Decision.model_validate_json(row["payload"]), row["decided_at"])
+        for row in rows
+    ]
 
 
-def _pair(decisions: list[Decision]) -> list[dict[str, Any]]:
+def _pair(rows: list[tuple[Decision, str]]) -> list[dict[str, Any]]:
     """Group `-base` and `-gs` siblings into one row per base id."""
-    bucket: dict[str, dict[str, Decision]] = defaultdict(dict)
-    for d in decisions:
+    bucket: dict[str, dict[str, tuple[Decision, str]]] = defaultdict(dict)
+    for d, decided_at in rows:
         base_id, kind = _strip_suffix(d.job_id)
         if kind == "other":
             continue
-        bucket[base_id][kind] = d
+        bucket[base_id][kind] = (d, decided_at)
 
     pairs: list[dict[str, Any]] = []
     for base_id, twins in bucket.items():
-        b = twins.get("baseline")
-        g = twins.get("greenshift")
-        if b is None or g is None:
+        b_pair = twins.get("baseline")
+        g_pair = twins.get("greenshift")
+        if b_pair is None or g_pair is None:
             continue
+        b, b_decided_at = b_pair
+        g, g_decided_at = g_pair
         baseline_g = b.components.total_carbon_g
         greenshift_g = g.components.total_carbon_g
         baseline_overhead = b.overhead.total_co2_g if b.overhead else 0.0
@@ -115,6 +123,10 @@ def _pair(decisions: list[Decision]) -> list[dict[str, Any]]:
         # ever swamps the savings, this number turns negative and the
         # dashboard makes that visible.
         net_saved = (baseline_g - greenshift_g) - (greenshift_overhead - baseline_overhead)
+        # Use the real DB-row decided_at (when the decision committed) rather
+        # than the slot's future start_time — otherwise the dashboard's
+        # "X seconds ago" labels render as negative numbers.
+        decided_at_iso = max(g_decided_at, b_decided_at)
         pairs.append({
             "base_id": base_id,
             # Source region — both twins share the same job source by
@@ -134,8 +146,7 @@ def _pair(decisions: list[Decision]) -> list[dict[str, Any]]:
             "net_saved_g": round(net_saved, 2),
             "curtailment": g.curtailment_active,
             "negative_price": "negative price" in (g.explanation or "").lower(),
-            "decided_at": (g.start_time or b.start_time or
-                           datetime.now(timezone.utc)).isoformat(),
+            "decided_at": decided_at_iso,
             # Latest pair drags its full pipeline trace into the dashboard
             # so the user can see "what GreenShift actually did" alongside
             # "what the LB did".

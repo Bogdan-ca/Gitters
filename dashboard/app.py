@@ -1634,13 +1634,6 @@ def _topbar_html(
         pulse_color = "var(--acc-cool)"
         pulse_shadow = "rgba(56,189,248,0.55)"
         badge = '<span style="color: var(--acc-cool);">REFRESHING…</span>'
-    elif stale_age is not None:
-        pulse_color = "var(--acc-warn)"
-        pulse_shadow = "rgba(251,191,36,0.55)"
-        badge = (
-            f'<span style="color: var(--acc-warn);">CACHED · '
-            f'{_format_age(stale_age)} OLD</span>'
-        )
     else:
         pulse_color = "var(--acc-clean)"
         pulse_shadow = "rgba(190,242,100,0.55)"
@@ -3015,27 +3008,22 @@ def _simulation_panel() -> None:
                     unsafe_allow_html=True,
                 )
 
-                # Per-job AI explanation. The agent narrates each Decision as
-                # it's made; we surface that line right under the BASE→GS
-                # summary so the user sees *why* this slot was picked. If the
-                # narration is missing (LLM unreachable, old pair without
-                # explanation), build a tiny deterministic line from the
-                # numeric fields so the row never goes blank.
-                gs_expl = (p.get("greenshift_explanation") or "").strip()
-                base_expl = (p.get("baseline_explanation") or "").strip()
-                if not gs_expl:
-                    pct = (saved / base_g * 100) if base_g else 0.0
-                    flags_inline = (
-                        " · curtailment-priced"
-                        if p.get("curtailment") else
-                        " · negative-price slot"
-                        if p.get("negative_price") else ""
-                    )
-                    gs_expl = (
-                        f"GreenShift routed to {gs_region} for {gs_g:,.0f} g vs "
-                        f"baseline {base_region} {base_g:,.0f} g — "
-                        f"{saved:+,.0f} g saved ({pct:+.1f}%){flags_inline}."
-                    )
+                # Per-job deterministic summary — no LLM call. The optimizer
+                # already produced the numbers; we just compose them. The
+                # aggregate AI narration at the bottom of the tab makes one
+                # LLM call covering ALL recent pairs, not one per row.
+                pct = (saved / base_g * 100) if base_g else 0.0
+                flags_inline = (
+                    " · curtailment-priced"
+                    if p.get("curtailment") else
+                    " · negative-price slot"
+                    if p.get("negative_price") else ""
+                )
+                summary_line = (
+                    f"GreenShift routed to {gs_region} for {gs_g:,.0f} g vs "
+                    f"baseline {base_region} {base_g:,.0f} g — "
+                    f"{saved:+,.0f} g saved ({pct:+.1f}%){flags_inline}."
+                )
                 st.markdown(
                     "<div style='margin-top:0.7rem;padding:0.7rem 0.95rem;"
                     "background:var(--bg-1);border-left:3px solid var(--acc-clean);"
@@ -3043,24 +3031,11 @@ def _simulation_panel() -> None:
                     "font-size:0.86rem;line-height:1.5;color:var(--text-2);'>"
                     "<span style='font-family:var(--mono);font-size:0.6rem;"
                     "letter-spacing:0.18em;text-transform:uppercase;"
-                    "color:var(--text-4);margin-right:0.5rem;'>AI · per job</span>"
-                    f"{gs_expl}"
+                    "color:var(--text-4);margin-right:0.5rem;'>summary</span>"
+                    f"{summary_line}"
                     "</div>",
                     unsafe_allow_html=True,
                 )
-                if base_expl and base_expl != gs_expl:
-                    st.markdown(
-                        "<div style='margin-top:0.4rem;padding:0.55rem 0.95rem;"
-                        "background:var(--bg-1);border-left:3px solid var(--acc-warn);"
-                        "border-radius:4px;font-family:var(--display);"
-                        "font-size:0.78rem;line-height:1.45;color:var(--text-3);'>"
-                        "<span style='font-family:var(--mono);font-size:0.58rem;"
-                        "letter-spacing:0.18em;text-transform:uppercase;"
-                        "color:var(--text-4);margin-right:0.5rem;'>baseline trace</span>"
-                        f"{base_expl}"
-                        "</div>",
-                        unsafe_allow_html=True,
-                    )
 
                 # Pipeline cards — full per-job stage breakdown for both
                 # schedulers. Only render if the pair carries pipelines.
@@ -3102,7 +3077,6 @@ def _simulation_panel() -> None:
                 <div class="gs-eyebrow">Honest accounting · the cost of deciding</div>
                 <h2>Pipeline overhead vs delivered savings</h2>
             </div>
-            <div class="gs-eyebrow">overhead constants · sourced</div>
         </div>
         """).strip(),
         unsafe_allow_html=True,
