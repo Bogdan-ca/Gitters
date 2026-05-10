@@ -154,10 +154,20 @@ async def _get_electricity_mt(iso3: str) -> float | None:
 class ClimateTRACEAdapter:
     name = "climate_trace"
 
+    # Process-wide kill switch. Climate TRACE's v6 endpoint has been moved /
+    # removed before; once we see a 404 (or any auth-style 4xx) on any
+    # country, every subsequent country call will fail the same way. Flip
+    # this to True after the first such failure so the rest of the seed /
+    # hydrate cycle skips the adapter instead of spamming a 404 per slot.
+    _disabled: bool = False
+
     def __init__(self, regions_map: dict[str, dict] | None = None) -> None:
         self.regions = regions_map or regions()
 
     async def hydrate(self, slots: list[CandidateSlot]) -> list[CandidateSlot]:
+        if ClimateTRACEAdapter._disabled:
+            return slots
+
         regions_needed = {s.region for s in slots if s.region in _REGION_TO_ISO3}
 
         mt_by_region: dict[str, float | None] = {}
@@ -165,6 +175,19 @@ class ClimateTRACEAdapter:
             iso3 = _REGION_TO_ISO3[region]
             try:
                 mt_by_region[region] = await _get_electricity_mt(iso3)
+            except httpx.HTTPStatusError as exc:
+                # 4xx on the country endpoint means the upstream URL shape
+                # changed — every region will fail the same way. Disable
+                # the adapter for the rest of the process and bail.
+                if 400 <= exc.response.status_code < 500:
+                    log.warning(
+                        "climate_trace disabled for this process: %s on %s",
+                        exc.response.status_code, exc.request.url,
+                    )
+                    ClimateTRACEAdapter._disabled = True
+                    return slots
+                log.warning("climate_trace fetch failed for %s (%s): %s", region, iso3, exc)
+                mt_by_region[region] = None
             except Exception as exc:
                 log.warning("climate_trace fetch failed for %s (%s): %s", region, iso3, exc)
                 mt_by_region[region] = None

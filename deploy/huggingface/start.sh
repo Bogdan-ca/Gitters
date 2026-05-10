@@ -12,7 +12,10 @@ echo "[start] init_db"
 python scripts/init_db.py
 
 echo "[start] seed_decisions (best-effort, LLM-disabled to avoid boot-time API spend)"
-GREENSHIFT_DISABLE_LLM=1 python scripts/seed_decisions.py --pairs 200 \
+# Smaller seed than dev: HF free-tier egress means each pair fans out to
+# ~40 adapters and a few hundred HTTP calls, so 200 pairs took 5 min.
+# 60 pairs gives the dashboard enough history without delaying boot.
+GREENSHIFT_DISABLE_LLM=1 python scripts/seed_decisions.py --pairs 60 \
   || echo "[start] seed_decisions failed — continuing"
 
 echo "[start] uvicorn :8000 (background)"
@@ -30,6 +33,17 @@ for i in $(seq 1 40); do
   fi
   sleep 0.5
 done
+
+# Auto-start the in-process simulator so the live feed gets fresh paired
+# decisions every few seconds. Without this the dashboard's "X seconds
+# ago" labels keep showing the boot-time seeded pairs and never advance.
+echo "[start] kicking off /simulation/start (interval=12s)"
+(
+  curl -fsS -X POST "$GREENSHIFT_API/simulation/start?interval_s=12" \
+    >/dev/null 2>&1 \
+    && echo "[start] simulator running" \
+    || echo "[start] simulator start failed — feed will only show seeded pairs"
+) &
 
 # Pre-warm /sustainability in the background. The endpoint fans out to ~40
 # upstream adapters (Eurostat, Ember, WRI, Boavizta, …) and on HF Spaces'

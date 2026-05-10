@@ -1905,41 +1905,6 @@ elif bar is not None:
 
 
 # ---------------------------------------------------------------------------
-# DEPLOYMENT BANNER
-# ---------------------------------------------------------------------------
-
-st.markdown(
-    """
-    <div style="
-        font-family: var(--mono);
-        font-size: 0.7rem;
-        letter-spacing: 0.16em;
-        text-transform: uppercase;
-        color: var(--text-3);
-        padding: 0.45rem 0.9rem;
-        margin: 0 0 0.9rem 0;
-        border: 1px solid var(--line);
-        border-radius: var(--r-md);
-        background: var(--bg-1);
-        display: flex;
-        gap: 0.7rem;
-        align-items: center;
-        justify-content: space-between;
-    ">
-      <span>● live · deployed on Hugging Face Spaces</span>
-      <a href="https://huggingface.co/spaces/Bogdan-ca/greenshift"
-         target="_blank" rel="noopener"
-         style="color: var(--acc-violet); text-decoration: none;
-                font-family: var(--mono); letter-spacing: 0.12em;">
-         huggingface.co/spaces/Bogdan-ca/greenshift ↗
-      </a>
-    </div>
-    """,
-    unsafe_allow_html=True,
-)
-
-
-# ---------------------------------------------------------------------------
 # MAIN TABS
 # ---------------------------------------------------------------------------
 
