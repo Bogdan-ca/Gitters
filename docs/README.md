@@ -36,10 +36,10 @@ decision — never raises a 500 from a flaky upstream.
 ## Coverage at a glance
 
 - **20 regions** — EU (DE, DK1, ES, RO, FR, GB, NL, BE, AT, PT, IT-NORD, PL, SE3, FI, NO2) + US (CAL, TEX, NY, MIDA, NW).
-- **30 adapter modules** — carbon, prices, generation mix, weather (5 sources), GPU pricing (3 sources), cloud pricing (5 sources), static context, plus an in-memory fleet simulator.
+- **43 adapters in pipeline** — carbon, prices, generation mix, weather (5 sources), GPU pricing (3 sources), cloud pricing (5 sources), water / drought / streamflow, air quality, community burden, e-waste, embodied carbon, country fallbacks, annual emission factors, regulatory + operator badges, and a mock baseline that lets every live source overwrite a synthetic floor.
 - **8-step LLM provider chain** — Gemini → Groq → Cerebras → Mistral → OpenRouter → Cloudflare → Cohere → OpenAI → templated fallback.
-- **11 HTTP endpoints** — `/healthz`, `/jobs`, `/budgets/{team}`, `/decisions`, `/load`, `/live`, `/live/{region}`, `/sustainability`, `/sustainability/{region}`, plus `/openapi.json` and `/docs`.
-- **114 unit tests, no external network** — adapter parsers, endpoints, optimizer, LLM fallback, fleet simulator, live snapshot cache.
+- **15 HTTP endpoints** — `/healthz`, `/jobs`, `/budgets/{team}`, `/decisions`, `/load`, `/live`, `/live/{region}`, `/sustainability`, `/sustainability/{region}`, `/simulation/state`, `/simulation/start`, `/simulation/stop`, `/simulation/pairs`, `/simulation/insights`, `/agent/plan`, plus `/openapi.json` and `/docs`.
+- **115 unit tests, no external network** — adapter parsers, endpoints, optimizer, LLM fallback, fleet simulator, live snapshot cache, payload-shape regressions.
 
 For a per-API user-facing how-to (signup links, smoke-test curls), see
 the root-level [`HOW_TO_USE.md`](../HOW_TO_USE.md). The docs in this

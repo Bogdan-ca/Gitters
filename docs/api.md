@@ -24,6 +24,12 @@ an end-to-end picture see [`architecture.md`](architecture.md) and
 | GET    | `/live/{region}`  | Single-region projection of `/live`      |
 | GET    | `/sustainability` | Per-region sustainability projection (water, carbon, embodied, e-waste, air, community, badges) |
 | GET    | `/sustainability/{region}` | Single-region projection of `/sustainability` |
+| GET    | `/simulation/state` | Current simulator state (running, interval, pair counts) |
+| POST   | `/simulation/start` | Start the in-process baseline-vs-GreenShift traffic simulator |
+| POST   | `/simulation/stop`  | Stop the simulator |
+| GET    | `/simulation/pairs` | Aggregated baseline / GreenShift decision pairs (no LLM) |
+| GET    | `/simulation/insights` | Pairs + LLM-generated narrative for the dashboard |
+| POST   | `/agent/plan`     | Sandboxed LLM-as-planner vs optimizer comparison |
 | GET    | `/openapi.json`   | Auto-generated OpenAPI 3 schema          |
 | GET    | `/docs`           | Auto-generated Swagger UI                |
 
@@ -473,6 +479,177 @@ async with httpx.AsyncClient(base_url="http://localhost:8000") as client:
         gb = r.json()
         print("GB:", gb["intensity_g_per_kwh"], "g/kWh", f"({gb['intensity_index']})")
 ```
+
+---
+
+## Simulation endpoints — `/simulation/*`
+
+The simulator is an in-process traffic generator (`api/simulator.py`) that
+fires synthetic jobs at the orchestrator twice per cycle: once via
+`mode="baseline"` (the carbon-blind LB strawman, default strategy
+`source_pin`) and once via `mode="honest"` (GreenShift). Both lanes share
+the same hydrated candidate pool, so the only thing that differs is which
+slot each policy picks. Job-id pairing uses suffixes: `…-base` and `…-gs`.
+
+The simulator **auto-starts** at backend boot unless
+`GREENSHIFT_AUTO_SIMULATE=0` is set in the environment. Its tick interval
+defaults to 10s and is configurable via `GREENSHIFT_SIM_INTERVAL_S`.
+
+### `GET /simulation/state`
+
+Returns whether the simulator is running, its tick interval, and how many
+pairs have been written since boot. Cheap; safe to poll.
+
+```bash
+curl -s http://localhost:8000/simulation/state | jq
+```
+
+### `POST /simulation/start`
+
+Idempotent — returns the same shape as `/simulation/state`. Optional
+`interval_s` query parameter overrides the tick rate.
+
+```bash
+curl -X POST 'http://localhost:8000/simulation/start?interval_s=5'
+```
+
+### `POST /simulation/stop`
+
+Stops the background task. The decision log is preserved.
+
+### `GET /simulation/pairs`
+
+Aggregated baseline / GreenShift decision pairs over the last `hours`
+window (default 6, max 72). No LLM call — fast enough for sub-second
+dashboard polling. The response carries:
+
+- `aggregate` — totals, per-region splits, overhead ledger, and the
+  `net_saved_total_g` headline (savings *after* subtracting GreenShift's
+  pipeline overhead).
+- `pairs` — up to `limit` recent pairs (default 50, max 500), each with
+  baseline/GreenShift regions, totals, overhead, and the full pipeline
+  trace for the most recent pair so the dashboard can render it.
+
+```bash
+curl -s 'http://localhost:8000/simulation/pairs?hours=6&limit=50' | jq '.aggregate.net_saved_total_g'
+```
+
+### `GET /simulation/insights`
+
+Same shape as `/simulation/pairs` but also runs the LLM provider chain
+(`api/insights.py`) over the aggregate to produce a 1-sentence headline
+plus three bullet observations. At least one bullet is required to
+address overhead so the narration can't gloss over GreenShift's own
+cost.
+
+The endpoint is idempotent but does call the LLM, so it's slower (use
+`/simulation/pairs` for tight polling and `/simulation/insights` only
+when refreshing the narrative panel).
+
+```bash
+curl -s 'http://localhost:8000/simulation/insights?hours=6' | jq '.narrative'
+```
+
+---
+
+## `POST /agent/plan`
+
+Sandboxed comparison endpoint. Hands a batch of `JobManifest`s to an
+LLM-as-planner with read-only tools (`list_zones`, `forecast`,
+`what_would_optimizer_do`, `score_plan`). The agent's proposed assignments
+are then re-scored with **the same `optimizer.score_slot` function** that
+the production path uses, so the optimizer-vs-agent comparison is honest:
+both lanes see the same hydrated candidates, both use the same scorer,
+only the policy differs.
+
+Critical invariants (enforced in `api/sandbox.py` and `api/agent_planner.py`):
+
+- **No writes.** No decision row, no budget debit, no load-fleet
+  dispatch. The endpoint returns a comparison object only.
+- **Same scorer for both lanes** — the agent cannot claim savings the
+  optimizer's own math doesn't agree with.
+- **Disqualification on incomplete plans.** If the agent leaves any job
+  unassigned, returns malformed JSON, or hits per-job validation errors
+  (missing region, deadline violation, unknown slot key), the comparison
+  reports `winner = "optimizer (<reason>)"` with `savings_g = 0`.
+  Otherwise an agent could "win" by intentionally producing 0 g malformed
+  entries.
+
+### Request shape
+
+```json
+{
+  "jobs": [
+    { "job_id": "agent-1", "deadline": "2026-05-11T18:00:00Z", "compute": {"cpu": 8, "memory_gb": 32, "gpu": "A100"},
+      "estimated_kwh": 50.0, "data_size_gb": 12.0, "source_region": "DE",
+      "allowed_regions": ["DE","FR","ES","GB","DK1","NO2"],
+      "team": "acme-research", "mode": "honest" }
+  ]
+}
+```
+
+`jobs` is required; minimum 1, maximum 20 entries per batch.
+
+### Query parameters
+
+| Param           | Type | Default | Notes |
+| --------------- | ---- | ------- | ----- |
+| `include_trace` | bool | `false` | When true, also returns the agent's full tool-call transcript. |
+
+### Response shape
+
+```json
+{
+  "world": {
+    "regions": ["DE", "FR", "ES", "GB", "DK1", "NO2"],
+    "slots": 288,
+    "hydrate_ms": 1840.7,
+    "adapter_count": 43,
+    "now_floor": "2026-05-10T15:00:00+00:00",
+    "max_deadline": "2026-05-11T18:00:00+00:00"
+  },
+  "optimizer": {
+    "total_g": 4521.2, "naive_total_g": 18843.4,
+    "per_job": [{"job_id": "agent-1", "region": "FR", "start_time": "...", "total_g": 4521.2}],
+    "unassigned": [], "errors": []
+  },
+  "agent": {
+    "status": "ok", "iterations": 4, "provider": "gemini",
+    "rationale": "Picked FR for low fossil share; ES is wind-rich but cross-region overhead pushes it up.",
+    "total_g": 4540.8, "naive_total_g": 18843.4,
+    "per_job": [...],
+    "unassigned": [], "errors": []
+  },
+  "comparison": {
+    "fully_assigned": true,
+    "disqualifier": "",
+    "savings_g": -19.6,
+    "savings_pct": -0.43,
+    "winner": "optimizer"
+  },
+  "tool_calls": null
+}
+```
+
+### Status codes
+
+| Status | When                                                              |
+| ------ | ----------------------------------------------------------------- |
+| `200`  | Comparison produced (including disqualified plans).               |
+| `422`  | Request body failed Pydantic validation (e.g. `jobs` length).     |
+| `503`  | World could not be hydrated (e.g. all `allowed_regions` unknown). |
+
+### curl
+
+```bash
+curl -X POST http://localhost:8000/agent/plan?include_trace=true \
+  -H 'content-type: application/json' \
+  -d '{ "jobs": [ ... ] }' | jq '.comparison'
+```
+
+The `scripts/run_agent_benchmark.py` harness drives this endpoint over
+a deterministic batch and writes a CSV the dashboard's agent panel
+reads.
 
 ---
 

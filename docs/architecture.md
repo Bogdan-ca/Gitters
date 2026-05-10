@@ -24,6 +24,10 @@ process boundaries; there is no message bus, no queue, no service mesh.
                   v                             v                            v
          orchestrator.run()             live.snapshot()            load.snapshot() / record_assignment()
          (POST /jobs)                   (GET /live, /live/{r})     (GET /load)
+         simulator.tick()               sustainability.snapshot()  insights.snapshot()
+         (in-process traffic gen)       (GET /sustainability)      (GET /simulation/insights)
+         sandbox.build_world()          agent_planner.plan()
+         (POST /agent/plan)             (LLM-as-planner sandbox)
                   |                             |                            ^
                   v                             v                            |
          build (region x hour)          build 1 slot per region              |
@@ -348,8 +352,12 @@ Three OS processes:
 1. **FastAPI gateway** — `uvicorn api.main:app --reload --port 8000`.
    Handles `POST /jobs`, `GET /live`, `GET /live/{region}`,
    `GET /load`, `GET /budgets/{team}`, `GET /decisions`,
-   `GET /healthz`. Holds the in-memory `live` cache and the
-   `_LoadTracker` state for the simulated server fleet.
+   `GET /sustainability`, `GET /sustainability/{region}`,
+   `/simulation/*` (`state` / `start` / `stop` / `pairs` / `insights`),
+   `POST /agent/plan`, and `GET /healthz`. Holds the in-memory `live` and
+   `sustainability` caches and the `_LoadTracker` state for the
+   simulated server fleet, plus the in-process `simulator` background
+   task that fires the baseline-vs-GreenShift twin jobs.
 
 2. **Streamlit dashboard** — `streamlit run dashboard/app.py
    --server.port 8501`. Polls the gateway over HTTP. Has its own
@@ -372,6 +380,36 @@ prewarm script and the gateway never write at the same time during a
 demo (prewarm runs ~30 min before).
 
 For schema details see [`./internals.md`](./internals.md).
+
+## The simulator and the agent-planner sandbox
+
+Two pieces of code sit alongside the optimizer to make the demo
+auditable:
+
+- **`api/simulator.py`** — in-process traffic generator. Each tick
+  synthesizes a `JobManifest`, runs `orchestrator.run` with
+  `mode="baseline"` (carbon-blind LB strawman) and again with
+  `mode="honest"` (GreenShift). The two decisions share a base job-id
+  with `…-base` and `…-gs` suffixes so the dashboard can pair them.
+  Auto-starts at backend boot unless `GREENSHIFT_AUTO_SIMULATE=0`.
+  `api/insights.py` aggregates the pairs and runs the LLM provider
+  chain to produce a 1-sentence headline + 3 bullet observations; the
+  prompt requires at least one bullet to address the
+  `savings_to_overhead_ratio` so the narration can't gloss over
+  GreenShift's pipeline cost.
+
+- **`api/sandbox.py` + `api/agent_planner.py`** — read-only world for
+  `POST /agent/plan`. Hands the LLM a batch of jobs plus four tools
+  (`list_zones`, `forecast`, `what_would_optimizer_do`, `score_plan`).
+  The agent's proposed assignments are then re-scored with the same
+  `optimizer.score_slot` function the production path uses, so the
+  agent-vs-optimizer comparison is honest. Nothing in this path
+  writes to the decisions log, the budget ledger, or the load fleet.
+  Disqualification rules in `api/main.py::agent_plan` ensure an agent
+  can't "win" by intentionally producing 0-g malformed entries.
+
+Both lanes feed off the same hydrated candidate pool; the only thing
+that varies is which slot the policy picks.
 
 ## Where to read next
 
