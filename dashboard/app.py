@@ -79,7 +79,7 @@ API_URL = os.getenv("GREENSHIFT_API", "http://localhost:8000")
 # adapter can still flirt with the per-adapter cap, so 10s leaves
 # headroom without locking the UI on a truly dead upstream.
 HTTP_TIMEOUT = 10.0
-SUSTAIN_TIMEOUT = 12.0  # /sustainability is the heavy one
+SUSTAIN_TIMEOUT = 30.0  # /sustainability is the heavy one
 # One quick retry on transient timeouts/connection drops. Anything past
 # the second attempt is a real outage — fall through to the disk cache.
 HTTP_RETRY_DELAY = 0.4

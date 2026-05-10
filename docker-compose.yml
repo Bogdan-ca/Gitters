@@ -18,10 +18,6 @@
 #                     `docker compose --profile prewarm up prewarm`
 #   * `simulator`   — load-balancer demo posting jobs into the API.
 #                     `docker compose --profile simulator up simulator`
-#   * `benchmark`   — runs scripts/run_benchmark.py against the API and writes
-#                     benchmarks/results.csv into a shared volume the dashboard
-#                     reads to render the carbon-waterfall tab with real data.
-#                     `docker compose --profile benchmark up benchmark`
 #
 # The image is built once (by the api service) and reused everywhere via the
 # shared `greenshift:latest` tag; later services just pull that local image.
@@ -75,6 +71,8 @@ services:
     depends_on:
       api:
         condition: service_healthy
+      benchmark:
+        condition: service_completed_successfully
     environment:
       GREENSHIFT_API: http://api:8000
       GREENSHIFT_DB: /data/greenshift.db
@@ -110,14 +108,12 @@ services:
       - greenshift-data:/data
     restart: "no"
 
-  # Benchmark runner. Posts N synthetic jobs (naive + honest) and writes
-  # results.csv into ./benchmarks/ which the dashboard bind-mounts read-only.
-  # One-shot: `docker compose --profile benchmark run --rm benchmark`.
-  # Tweak job count via BENCH_N (default 30).
+  # Benchmark runner. Runs automatically on first `docker compose up`.
+  # Skips if results.csv already exists so re-runs are instant.
+  # To force a fresh run: docker compose run --rm benchmark
   benchmark:
     <<: [*greenshift-image, *greenshift-env]
     container_name: greenshift-benchmark
-    profiles: ["benchmark"]
     depends_on:
       api:
         condition: service_healthy
@@ -128,7 +124,8 @@ services:
       - sh
       - -c
       - >-
-        python scripts/run_benchmark.py
+        test -f /app/benchmarks/results.csv
+        || python scripts/run_benchmark.py
         --api "$$GREENSHIFT_API"
         --n "$$BENCH_N"
         --out /app/benchmarks/results.csv
