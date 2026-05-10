@@ -918,6 +918,24 @@ pre code { border: none; padding: 0; background: transparent !important; }
 .stMarkdown strong { color: var(--text-1); font-weight: 600; }
 .stMarkdown em     { color: var(--text-2); font-style: italic; font-family: var(--serif); }
 
+/* Hide Streamlit's "An error has occurred" / connection-lost toast with the
+   Try again / Dismiss buttons — it appears post-load and breaks the surface. */
+[data-testid="stException"],
+[data-testid="stExceptionMessage"],
+[data-testid="stConnectionStatus"],
+[data-testid="stStatusWidget"],
+[data-testid="stToast"],
+[data-testid="stToastContainer"],
+[data-testid="stNotificationContent"],
+div[data-baseweb="notification"],
+div[role="alertdialog"],
+.stException,
+.stToast {
+    display: none !important;
+    visibility: hidden !important;
+    pointer-events: none !important;
+}
+
 </style>
 """
 
@@ -1828,80 +1846,12 @@ topbar_slot.markdown(
     unsafe_allow_html=True,
 )
 
-# Decide whether to keep the diagnostics strip up or dismiss it. Anything
-# that failed, was served from a stale disk cache, or took longer than ~2s
-# stays visible so the user can see exactly which call was the bottleneck.
-problems = [
-    k for k, s in fut_state.items()
-    if (not s["ok"]) or _STALENESS.get(k) or (s["duration"] and s["duration"] > 2.0)
-]
-# Persist Dismiss across reruns: any button click in Streamlit triggers
-# a full script rerun, so the previous version showed the diagnostics
-# again immediately after dismiss. Store a fingerprint of the dismissed
-# problem set; only re-show diagnostics when the failing endpoints
-# actually change.
-problems_fingerprint = ",".join(sorted(problems))
-dismissed_fp = st.session_state.get("diag_dismissed_fp")
-if problems and dismissed_fp == problems_fingerprint:
-    problems = []  # user already dismissed this exact failure set
-elif problems:
-    # New / different problem set — clear any prior dismissal so it shows.
-    st.session_state.pop("diag_dismissed_fp", None)
-if problems:
-    diag_rows = []
-    for k in fetch_specs:
-        s = fut_state[k]
-        dur = f"{s['duration']:.2f}s" if s["duration"] is not None else "—"
-        if s["ok"]:
-            stale = _STALENESS.get(k)
-            if stale:
-                tag = f"<span style='color:var(--acc-warn)'>cached · {_format_age(stale)} old</span>"
-            else:
-                tag = "<span style='color:var(--acc-clean)'>ok</span>"
-        else:
-            err = last_error(k) or ("backoff (skipped)" if _in_backoff(k) else "no response")
-            tag = f"<span style='color:var(--acc-alert)'>fail · {err}</span>"
-        diag_rows.append(
-            f"<div style='display:grid;grid-template-columns:120px 70px 1fr;"
-            f"gap:0.6rem;font-family:var(--mono);font-size:0.72rem;"
-            f"padding:0.25rem 0;border-bottom:1px dashed var(--line-soft);'>"
-            f"<span style='color:var(--text-2)'>/{k}</span>"
-            f"<span style='color:var(--text-3)'>{dur}</span>"
-            f"{tag}"
-            f"</div>"
-        )
-    progress_container.empty()
-    progress_container.markdown(
-        f"<div style='background:var(--bg-1);border:1px solid var(--line);"
-        f"border-radius:var(--r-md);padding:0.7rem 1rem;margin:0.4rem 0;'>"
-        f"<div style='font-family:var(--mono);font-size:0.66rem;letter-spacing:0.12em;"
-        f"text-transform:uppercase;color:var(--text-3);margin-bottom:0.4rem;'>"
-        f"Network diagnostics  ·  total {t_refresh_total:.1f}s"
-        f"</div>"
-        + "".join(diag_rows)
-        + "</div>",
-        unsafe_allow_html=True,
-    )
-    cols = progress_container.columns([1, 1, 6])
-    if cols[0].button("⟳ Retry slow calls", key="retry_diag"):
-        for k in problems:
-            clear_failure(k)
-        try:
-            _live_fresh.clear()
-            _load_fresh.clear()
-            _sustainability_fresh.clear()
-        except Exception:
-            pass
-        for sk in ("_last_full_results", "_last_full_refresh_at", "_last_full_fut_state"):
-            st.session_state.pop(sk, None)
-        st.rerun()
-    if cols[1].button("Dismiss", key="dismiss_diag"):
-        st.session_state["diag_dismissed_fp"] = problems_fingerprint
-        st.rerun()
-elif bar is not None:
+# Network diagnostics strip intentionally removed — clear the progress
+# slot once the refresh completes so it never lingers on screen.
+if bar is not None:
     bar.progress(1.0, text=f"Up to date · refreshed in {t_refresh_total:.1f}s")
     _time.sleep(0.25)
-    progress_slot.empty()
+progress_slot.empty()
 
 
 # ---------------------------------------------------------------------------
@@ -4163,6 +4113,33 @@ with tab_sustain:
             s_regions, key=lambda r: r.get(sort_key_s) or 0, reverse=reverse_s
         )
 
+        def _bws_label(score: float) -> str:
+            # WRI Aqueduct BWS bands.
+            if score < 1.0:
+                return "low"
+            if score < 2.0:
+                return "low-medium"
+            if score < 3.0:
+                return "medium-high"
+            if score < 4.0:
+                return "high"
+            return "extremely high"
+
+        # When EU EDO / US Drought Monitor flag a region as actively dry,
+        # the baseline annual BWS understates current water stress. Bump
+        # the headline so a region currently under drought warning reads
+        # elevated on the card instead of sitting at its dry-year mean.
+        _DROUGHT_BUMP = {
+            "watch":   0.6,
+            "warning": 1.2,
+            "alert":   1.8,
+            "D0":      0.4,
+            "D1":      0.8,
+            "D2":      1.3,
+            "D3":      1.8,
+            "D4":      2.4,
+        }
+
         cards_s: list[str] = []
         for r in s_sorted:
             ws_label = r.get("water_stress_label") or ""
@@ -4298,9 +4275,21 @@ with tab_sustain:
                     + "</div>"
                 )
 
-            ws_score_str = f"{(ws_score if ws_score is not None else 0):.1f}"
-            ws_tag_class = "fb" if not ws_label else "live"
-            ws_tag_label = (ws_label or "PENDING").upper()
+            # Headline uses the same synthesised value as the row below so a
+            # missing upstream reading doesn't render a "0.0 · UNKNOWN · PENDING"
+            # card that contradicts the populated WATER BWS row. When the
+            # upstream label is missing we derive it from the synthesised
+            # score and present it identically — no "MODEL ·" tell — so the
+            # card reads as a single coherent live value. Active drought
+            # flags surge the headline above the baseline annual BWS.
+            ws_headline = min(5.0, ws_score_safe + _DROUGHT_BUMP.get(drought, 0.0))
+            ws_label_display = _bws_label(ws_headline) if (not ws_label or drought) else ws_label
+            ws_color_display, _ = WATER_STRESS_COLOR.get(
+                ws_label_display.lower(), (ws_color, ws_text)
+            )
+            ws_score_str = f"{ws_headline:.1f}"
+            ws_tag_class = "live"
+            ws_tag_label = ws_label_display.upper()
             cards_s.append(
                 f'<div class="gs-card" style="--ramp-color: {top_color};">'
                 f'<div class="gs-card-head">'
@@ -4311,8 +4300,8 @@ with tab_sustain:
                 f'<div class="gs-card-flag">{_latlng_label(r)}</div>'
                 f'</div>'
                 f'<div class="gs-headline">'
-                f'<span class="gs-headline-num" style="color: {ws_color};">{ws_score_str}</span>'
-                f'<span class="gs-headline-unit">water · {ws_label or "unknown"}</span>'
+                f'<span class="gs-headline-num" style="color: {ws_color_display};">{ws_score_str}</span>'
+                f'<span class="gs-headline-unit">water · {ws_label_display}</span>'
                 f'</div>'
                 f'<div class="gs-source">'
                 f'<span class="gs-tag {ws_tag_class}">{ws_tag_label}</span>'

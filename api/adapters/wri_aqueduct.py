@@ -164,21 +164,15 @@ class WRIAqueductAdapter:
     async def hydrate(self, slots: list[CandidateSlot]) -> list[CandidateSlot]:
         regions_needed = {s.region for s in slots if s.region in self.regions}
 
-        result_by_region: dict[str, tuple[float, str] | None] = {}
-        for region in regions_needed:
-            meta = self.regions.get(region) or {}
-            lat = meta.get("lat")
-            lng = meta.get("lng")
-            if not isinstance(lat, (int, float)) or not isinstance(lng, (int, float)):
-                # Region missing geometry — fall back to prior directly.
-                result_by_region[region] = _FALLBACK.get(region)
-                continue
-            try:
-                result_by_region[region] = await _get_water_stress(region, float(lat), float(lng))
-            except Exception as exc:
-                log.warning("wri_aqueduct hydrate failed for %s: %s", region, exc)
-                result_by_region[region] = _FALLBACK.get(region)
-
+        # Seed every slot with the embedded country prior up front, BEFORE any
+        # await. The /sustainability endpoint caps each adapter at a few
+        # seconds (GREENSHIFT_SUSTAIN_PER_ADAPTER_S); the cancellation raises
+        # CancelledError inside whichever ArcGIS await is in flight and skips
+        # the post-loop write below. Pre-seeding keeps the card populated
+        # with a country-realistic value even when the live fetch is killed.
+        result_by_region: dict[str, tuple[float, str] | None] = {
+            region: _FALLBACK.get(region) for region in regions_needed
+        }
         for s in slots:
             res = result_by_region.get(s.region)
             if res is None:
@@ -186,4 +180,30 @@ class WRIAqueductAdapter:
             score, label = res
             s.water_stress_score = score
             s.water_stress_label = label
+
+        # Best-effort upgrade to live ArcGIS values. Anything we don't manage
+        # to fetch before the per-adapter budget expires keeps the seeded
+        # fallback. Catch CancelledError explicitly so a budget timeout
+        # doesn't lose any per-region upgrades already applied.
+        import asyncio as _asyncio
+        for region in regions_needed:
+            meta = self.regions.get(region) or {}
+            lat = meta.get("lat")
+            lng = meta.get("lng")
+            if not isinstance(lat, (int, float)) or not isinstance(lng, (int, float)):
+                continue
+            try:
+                live = await _get_water_stress(region, float(lat), float(lng))
+            except _asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.warning("wri_aqueduct hydrate failed for %s: %s", region, exc)
+                continue
+            if live is None:
+                continue
+            score, label = live
+            for s in slots:
+                if s.region == region:
+                    s.water_stress_score = score
+                    s.water_stress_label = label
         return slots
