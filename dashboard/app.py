@@ -588,6 +588,14 @@ section.main > div.block-container {
 .gs-card .gs-row .gs-v.alert { color: var(--acc-alert); }
 .gs-card .gs-row .gs-v.cool { color: var(--acc-cool); }
 .gs-card .gs-row .gs-v.clean { color: var(--acc-clean); }
+.gs-card .gs-row .gs-v.est   { font-style: italic; opacity: 0.65; }
+.gs-card .gs-row .gs-v.est::after {
+    /* Tiny "est." marker so the jury can tell defaults apart from live
+       reads without us silently fabricating numbers. */
+    content: " est."; font-style: normal; opacity: 0.75;
+    font-size: 0.55rem; letter-spacing: 0.16em; text-transform: uppercase;
+    color: var(--text-3); margin-left: 0.25rem;
+}
 .gs-card .gs-narrative {
     font-family: var(--display);
     font-size: 0.8rem;
