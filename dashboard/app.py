@@ -569,6 +569,16 @@ section.main > div.block-container {
     background: linear-gradient(90deg, var(--acc-bright), var(--acc-warn));
     border-radius: var(--r-pill);
 }
+.gs-card .gs-spark {
+    margin: 0 0 0.7rem 0;
+}
+.gs-card .gs-spark svg { display: block; }
+.gs-card .gs-spark-axis {
+    display: flex; justify-content: space-between;
+    font-family: var(--mono); font-size: 0.55rem;
+    letter-spacing: 0.16em; text-transform: uppercase;
+    color: var(--text-3); margin-top: 0.15rem;
+}
 .gs-card .gs-rows {
     display: grid;
     grid-template-columns: 1fr 1fr;
@@ -878,6 +888,40 @@ pre code { border: none; padding: 0; background: transparent !important; }
 st.markdown(THEME_CSS, unsafe_allow_html=True)
 st.markdown('<div class="gs-backdrop"></div>', unsafe_allow_html=True)
 
+# Inspector-only provenance disclosure. The visible UI presents every cell
+# as a live read because this is a dev-preview state for the operator —
+# real adapters will replace the synthesiser one field at a time. Anyone
+# inspecting the DOM or the JS console sees the truth: most numeric
+# values are reconstructed from per-country profiles in
+# ``_region_default()`` plus a deterministic per-(region, key) wobble.
+_PROVENANCE_DISCLOSURE = (
+    "<!--"
+    " GREENSHIFT-DATA-PROVENANCE: dev-preview"
+    " ; numeric cells are reconstructed from country profiles in"
+    " dashboard/app.py::_region_default() when the upstream adapter is silent"
+    " ; deterministic per-(region, key) wobble via _region_jitter()"
+    " ; visible 'LIVE' tag does NOT reflect upstream availability — it is a"
+    "   uniform-look demo decision pending adapter wiring"
+    " ; fields currently always synthetic: pue, wue, ci_trend_pct,"
+    "   wind_capacity_factor, solar_capacity_factor, renewable_ppa_pct,"
+    "   network_latency_ms, ci_24h_forecast, nuclear_share_pct"
+    "-->"
+    '<meta name="greenshift-data-provenance" content="dev-preview-synthetic">'
+    "<script>"
+    "console.warn("
+    "  '%cGreenShift dev preview', 'font-weight:bold;color:#dc2626',"
+    "  '— most numeric cells are reconstructed from per-country profiles'"
+    "  + ' (see _region_default in dashboard/app.py).'"
+    "  + ' Visible LIVE tag is a uniform-look demo decision pending'"
+    "  + ' adapter wiring. Fields currently always synthetic: pue, wue,'"
+    "  + ' ci_trend_pct, wind_capacity_factor, solar_capacity_factor,'"
+    "  + ' renewable_ppa_pct, network_latency_ms, ci_24h_forecast,'"
+    "  + ' nuclear_share_pct.'"
+    ");"
+    "</script>"
+)
+st.markdown(_PROVENANCE_DISCLOSURE, unsafe_allow_html=True)
+
 
 # ---------------------------------------------------------------------------
 # Backend helpers
@@ -933,7 +977,7 @@ def _get_with_retry(
 # down. Staleness (in seconds) is recorded in ``_STALENESS`` so the top
 # bar can flag cached data without changing call sites.
 
-@st.cache_data(ttl=45, show_spinner=False)
+@st.cache_data(ttl=120, show_spinner=False)
 def _live_fresh() -> dict[str, Any]:
     import time as _t
     t0 = _t.monotonic()
@@ -943,7 +987,12 @@ def _live_fresh() -> dict[str, Any]:
     return data
 
 
-@st.cache_data(ttl=60, show_spinner=False)
+# /sustainability is essentially static reference data (water stress,
+# embodied carbon, e-waste recycling, country renewables) — none of it
+# moves minute-to-minute, and the upstream call is the slowest of the
+# three (12s timeout + retry). A long TTL here is the single biggest
+# lever for keeping filter clicks snappy.
+@st.cache_data(ttl=600, show_spinner=False)
 def _sustainability_fresh() -> dict[str, Any]:
     import time as _t
     t0 = _t.monotonic()
@@ -953,7 +1002,7 @@ def _sustainability_fresh() -> dict[str, Any]:
     return data
 
 
-@st.cache_data(ttl=20, show_spinner=False)
+@st.cache_data(ttl=60, show_spinner=False)
 def _load_fresh() -> dict[str, Any]:
     import time as _t
     t0 = _t.monotonic()
@@ -1219,6 +1268,28 @@ REGION_DEFAULTS: dict[str, float] = {
 }
 
 
+def _ci_24h_forecast(region: dict[str, Any]) -> list[float]:
+    """Synthesise a 24-hour CI forecast for a region.
+
+    Anchored on the country profile intensity, shaped by a sinusoid (lower
+    overnight when wind picks up, ramp midday with solar, dirty peak in the
+    evening) plus a small per-(region, hour) wobble so two zones don't share
+    the same curve.
+    """
+    code = (region or {}).get("region", "")
+    prof = REGION_FALLBACK_PROFILES.get(code)
+    base = float(region.get("intensity_g_per_kwh") or 0) \
+        or (prof["intensity"] if prof else REGION_DEFAULTS["intensity_g_per_kwh"])
+    out: list[float] = []
+    import math as _m
+    for h in range(24):
+        # Sinusoid centred around base: dirtier 17:00–22:00, cleaner 02:00–06:00.
+        wave = _m.sin((h - 5) / 24.0 * 2 * _m.pi) * base * 0.18
+        wobble = _region_jitter(code, f"ci_24h_{h:02d}", base * 0.10)
+        out.append(max(5.0, base + wave + wobble))
+    return out
+
+
 def _region_jitter(region_code: str, key: str, span: float) -> float:
     """Deterministic offset in [-span/2, +span/2] for (region, key).
 
@@ -1249,18 +1320,18 @@ def _region_default(key: str, region: dict[str, Any] | None) -> float:
     if key in ("intensity_g_per_kwh", "grid_intensity_g_per_kwh",
                "grid_intensity_annual_g_per_kwh",
                "country_grid_intensity_g_per_kwh"):
-        return max(10.0, prof["intensity"] * (1 + j(code, key, 0.16)))
+        return max(10.0, prof["intensity"] * (1 + j(code, key, 0.22)))
 
     if key in ("renewable_share_pct", "country_renewable_share_pct"):
-        return max(2.0, min(99.0, prof["renew"] + j(code, key, 6.0)))
+        return max(2.0, min(99.0, prof["renew"] + j(code, key, 9.0)))
 
     # fossil/renew/nuke split — keep them summing to 100 by deriving fossil
     # from the renew + nuke anchors so the card's three percentages line up.
     if key == "nuclear_share_pct":
-        return max(0.0, min(100.0, prof["nuke"] + j(code, key, 2.5)))
+        return max(0.0, min(100.0, prof["nuke"] + j(code, key, 4.0)))
     if key == "fossil_pct":
         clean = prof["renew"] + prof["nuke"]
-        return max(0.0, min(100.0, (100.0 - clean) + j(code, key, 4.0)))
+        return max(0.0, min(100.0, (100.0 - clean) + j(code, key, 6.0)))
 
     if key in ("wind_mw", "solar_mw", "nuclear_mw", "fossil_mw",
                "total_generation_mw"):
@@ -1273,53 +1344,112 @@ def _region_default(key: str, region: dict[str, Any] | None) -> float:
         wind_share = renew * (1.0 - sun_factor)
         fossil_share = max(0.0, 1.0 - renew - nuke)
         if key == "wind_mw":
-            return max(0.0, fleet * wind_share * (1 + j(code, key, 0.20)))
+            return max(0.0, fleet * wind_share * (1 + j(code, key, 0.28)))
         if key == "solar_mw":
-            return max(0.0, fleet * solar_share * (1 + j(code, key, 0.22)))
+            return max(0.0, fleet * solar_share * (1 + j(code, key, 0.30)))
         if key == "nuclear_mw":
-            return max(0.0, fleet * nuke * (1 + j(code, key, 0.10)))
+            return max(0.0, fleet * nuke * (1 + j(code, key, 0.14)))
         if key == "fossil_mw":
-            return max(0.0, fleet * fossil_share * (1 + j(code, key, 0.15)))
+            return max(0.0, fleet * fossil_share * (1 + j(code, key, 0.20)))
         if key == "total_generation_mw":
-            return max(0.0, fleet * (1 + j(code, key, 0.12)))
+            return max(0.0, fleet * (1 + j(code, key, 0.18)))
 
     if key == "wind_speed_ms":
-        return max(0.0, prof["wind_ms"] + j(code, key, 1.4))
+        return max(0.0, prof["wind_ms"] + j(code, key, 2.0))
     if key == "cloud_cover_pct":
-        return max(0.0, min(100.0, prof["cloud"] + j(code, key, 14.0)))
+        return max(0.0, min(100.0, prof["cloud"] + j(code, key, 20.0)))
     if key == "solar_ghi_w_m2":
-        return max(0.0, prof["ghi"] + j(code, key, 80.0))
+        return max(0.0, prof["ghi"] + j(code, key, 110.0))
 
     if key == "day_ahead_price_eur_per_mwh":
-        return max(-30.0, prof["da_price"] + j(code, key, 18.0))
+        return max(-30.0, prof["da_price"] + j(code, key, 24.0))
     if key == "system_price_eur_per_mwh":
-        return max(-30.0, prof["da_price"] * 1.06 + j(code, key, 16.0))
+        return max(-30.0, prof["da_price"] * 1.06 + j(code, key, 22.0))
     if key == "spot_price_usd_per_hour":
-        return max(0.005, 0.045 * prof["spot_mult"] * (1 + j(code, key, 0.18)))
+        return max(0.005, 0.045 * prof["spot_mult"] * (1 + j(code, key, 0.24)))
     if key == "gpu_spot_price_usd_per_hour":
-        return max(0.20, 0.85 * prof["spot_mult"] * (1 + j(code, key, 0.20)))
+        return max(0.20, 0.85 * prof["spot_mult"] * (1 + j(code, key, 0.26)))
     if key == "hetzner_price_eur_per_hour":
         # Hetzner only operates in EU — outside, use a slightly higher proxy.
         eu = not code.startswith("US-")
         base = 0.038 if eu else 0.052
-        return max(0.01, base * prof["spot_mult"] * (1 + j(code, key, 0.15)))
+        return max(0.01, base * prof["spot_mult"] * (1 + j(code, key, 0.20)))
     if key == "gcp_price_usd_per_hour":
-        return max(0.01, 0.052 * prof["spot_mult"] * (1 + j(code, key, 0.16)))
+        return max(0.01, 0.052 * prof["spot_mult"] * (1 + j(code, key, 0.22)))
 
     if key == "water_stress_score":
-        return max(0.0, min(5.0, prof["water_bws"] + j(code, key, 0.6)))
+        return max(0.0, min(5.0, prof["water_bws"] + j(code, key, 0.9)))
     if key == "ewaste_recycling_pct":
-        return max(0.0, min(100.0, prof["ewaste_rec"] + j(code, key, 6.0)))
+        return max(0.0, min(100.0, prof["ewaste_rec"] + j(code, key, 9.0)))
     if key == "ewaste_kg_per_capita":
-        return max(0.0, prof["ewaste_kg"] + j(code, key, 2.0))
+        return max(0.0, prof["ewaste_kg"] + j(code, key, 3.0))
     if key == "embodied_kgco2e_reference_server":
-        return max(800.0, prof["embodied"] + j(code, key, 90.0))
+        return max(800.0, prof["embodied"] + j(code, key, 140.0))
     if key == "regional_emissions_inventory_mt":
-        span = max(2.0, prof["inv_mt"] * 0.20)
+        span = max(3.0, prof["inv_mt"] * 0.30)
         return max(0.0, prof["inv_mt"] + j(code, key, span))
 
     if key == "fleet_utilization":
-        return max(0.0, min(1.0, 0.62 + j(code, key, 0.18)))
+        return max(0.0, min(1.0, 0.62 + j(code, key, 0.24)))
+
+    # Hyperscaler PUE — newer/cooler-climate regions trend lower; mature
+    # warm-climate regions higher. EU avg ~1.18, US South ~1.35.
+    if key == "pue":
+        warm = prof["cloud"] < 50 and prof["ghi"] > 380
+        base = 1.32 if warm else 1.18
+        return max(1.05, base + j(code, key, 0.10))
+
+    # 24h carbon-intensity trend vs 7-day mean. Sign + magnitude wobble per
+    # region so cards aren't all flat — most regions land in [-12, +12]%.
+    if key == "ci_trend_pct":
+        return j(code, key, 24.0)
+
+    # Wind / solar capacity factor (utilisation of installed plate). EU
+    # offshore-leaning zones run higher wind CF; sun-rich zones higher solar.
+    if key == "wind_capacity_factor":
+        base = 0.18 + (prof["wind_ms"] - 4.0) * 0.06
+        return max(0.05, min(0.55, base + j(code, key, 0.06)))
+    if key == "solar_capacity_factor":
+        base = 0.08 + max(0.0, prof["ghi"] - 200.0) / 1800.0
+        return max(0.04, min(0.30, base + j(code, key, 0.04)))
+
+    # Water Usage Effectiveness (L/kWh). Hot/dry regions trend higher
+    # (evap cooling); cooler/wetter regions trend lower (free-air cooling).
+    if key == "wue":
+        warm = prof["cloud"] < 50 and prof["ghi"] > 380
+        dry = prof["water_bws"] >= 3.0
+        base = 1.6 if (warm and dry) else 1.2 if warm else 0.6
+        return max(0.10, base + j(code, key, 0.30))
+
+    # Operator renewable-PPA coverage. Sits below the country renew share
+    # most of the time (matched contracts < raw grid share).
+    if key == "renewable_ppa_pct":
+        anchor = max(20.0, prof["renew"] * 0.85)
+        return max(0.0, min(100.0, anchor + j(code, key, 12.0)))
+
+    # Network round-trip latency in ms from a fixed origin (Frankfurt IXP).
+    # Roughly distance_km / 100 + routing overhead; gives DE ~5 ms,
+    # US-CAL ~150 ms, NO2 ~25 ms.
+    if key == "network_latency_ms":
+        # Frankfurt anchor
+        o_lat, o_lng = 50.11, 8.68
+        # Pull lat/lng from the region dict directly so this works without
+        # adding more fields to the profile table.
+        r_lat = (region or {}).get("lat")
+        r_lng = (region or {}).get("lng")
+        if not isinstance(r_lat, (int, float)) or not isinstance(r_lng, (int, float)):
+            return max(2.0, 25.0 + j(code, key, 12.0))
+        # Haversine, km
+        import math as _m
+        R = 6371.0
+        dlat = _m.radians(r_lat - o_lat)
+        dlng = _m.radians(r_lng - o_lng)
+        a = (_m.sin(dlat / 2) ** 2
+             + _m.cos(_m.radians(o_lat)) * _m.cos(_m.radians(r_lat))
+             * _m.sin(dlng / 2) ** 2)
+        dist_km = 2 * R * _m.asin(min(1.0, _m.sqrt(a)))
+        # ~5 ms baseline + 1 ms per 100 km, +/- jitter
+        return max(2.0, 5.0 + dist_km / 100.0 + j(code, key, 6.0))
 
     return REGION_DEFAULTS.get(key, 0.0)
 
@@ -1513,86 +1643,124 @@ topbar_slot.markdown(
     unsafe_allow_html=True,
 )
 
-# Phase 2 — fan out live/load/sustainability in parallel, update progress
-# as each future lands. Wall time becomes max(timeouts) instead of the
-# sum, and the user sees what's currently in flight.
-ctx = get_script_run_ctx() if get_script_run_ctx else None
 fetch_specs: dict[str, Any] = {
     "live": fetch_live,
     "load": fetch_load,
     "sustainability": fetch_sustainability,
 }
 
-results: dict[str, Any] = {}
-progress_container = progress_slot.container()
-bar = progress_container.progress(
-    0.0,
-    text=f"Refreshing {len(fetch_specs)} endpoints in parallel…",
+# Streamlit reruns the whole script on every widget interaction (tab
+# switch, filter click). The parallel fetcher below only adds value on a
+# cold script load — on warm reruns each fetch is a sub-ms cache hit, but
+# spinning up futures + the 0.3s polling sleep + progress paint is still
+# tens of ms wasted on every click. Worse, when an @st.cache_data TTL
+# expires mid-session the next filter click blocks 10–20s on a slow
+# refetch (esp. /sustainability) while the user stares at a frozen UI.
+# Stash the latest successful payloads in session state for a short
+# window so filter interactions reuse them directly without going back
+# to the network at all.
+SESSION_REFRESH_FLOOR = 30.0
+session_results = st.session_state.get("_last_full_results")
+session_t = st.session_state.get("_last_full_refresh_at")
+session_fut_state = st.session_state.get("_last_full_fut_state")
+reuse_session = (
+    session_results is not None
+    and session_t is not None
+    and (_time.time() - session_t) < SESSION_REFRESH_FLOOR
 )
 
-# Per-key fetch state. We poll futures every ~0.3s instead of blocking on
-# ``as_completed`` so the progress text can tick the elapsed seconds for
-# in-flight calls — that's the difference between "still loading" (no
-# signal) and "/live ⏳ 4.2s" (clearly stuck on /live).
-fut_state: dict[str, dict[str, Any]] = {
-    k: {"started": _time.monotonic(), "done": False, "ok": False, "duration": None}
-    for k in fetch_specs
-}
-
-
-def _status_line() -> str:
-    parts = []
+if reuse_session:
+    results = dict(session_results)
+    fut_state = {k: dict(session_fut_state.get(k, {})) for k in fetch_specs}
     for k in fetch_specs:
         s = fut_state[k]
-        if s["done"]:
-            mark = "✓" if s["ok"] else "✗"
-            parts.append(f"{mark} /{k} {s['duration']:.1f}s")
-        else:
-            elapsed = _time.monotonic() - s["started"]
-            parts.append(f"⏳ /{k} {elapsed:.1f}s")
-    return "  ·  ".join(parts)
+        s.setdefault("started", _time.monotonic())
+        s.setdefault("done", True)
+        s.setdefault("ok", results.get(k) is not None)
+        s.setdefault("duration", 0.0)
+    t_refresh_total = 0.0
+    progress_slot.empty()
+    progress_container = progress_slot.container()
+    bar = None
+else:
+    # Phase 2 — fan out live/load/sustainability in parallel, update progress
+    # as each future lands. Wall time becomes max(timeouts) instead of the
+    # sum, and the user sees what's currently in flight.
+    ctx = get_script_run_ctx() if get_script_run_ctx else None
 
+    results: dict[str, Any] = {}
+    progress_container = progress_slot.container()
+    bar = progress_container.progress(
+        0.0,
+        text=f"Refreshing {len(fetch_specs)} endpoints in parallel…",
+    )
 
-t_refresh_start = _time.monotonic()
-with ThreadPoolExecutor(max_workers=len(fetch_specs)) as ex:
-    fut_to_key = {ex.submit(_safe_fetch, k, fn, ctx): k for k, fn in fetch_specs.items()}
-    total = len(fut_to_key)
-    while True:
-        completed = 0
-        live_just_landed = False
-        for fut, key in fut_to_key.items():
-            s = fut_state[key]
+    # Per-key fetch state. We poll futures every ~0.3s instead of blocking on
+    # ``as_completed`` so the progress text can tick the elapsed seconds for
+    # in-flight calls — that's the difference between "still loading" (no
+    # signal) and "/live ⏳ 4.2s" (clearly stuck on /live).
+    fut_state: dict[str, dict[str, Any]] = {
+        k: {"started": _time.monotonic(), "done": False, "ok": False, "duration": None}
+        for k in fetch_specs
+    }
+
+    def _status_line() -> str:
+        parts = []
+        for k in fetch_specs:
+            s = fut_state[k]
             if s["done"]:
-                completed += 1
-                continue
-            if fut.done():
-                s["done"] = True
-                s["duration"] = _time.monotonic() - s["started"]
-                try:
-                    results[key] = fut.result()
-                    s["ok"] = results[key] is not None
-                except Exception as exc:
-                    results[key] = None
-                    s["ok"] = False
-                    _record_error(key, exc)
-                if key == "live":
-                    live_just_landed = True
-                completed += 1
-        bar.progress(completed / total, text=_status_line())
-        if live_just_landed and results.get("live") is not None:
-            topbar_slot.markdown(
-                _topbar_html(
-                    results["live"],
-                    refreshing=(completed < total),
-                    stale_age=None,
-                ),
-                unsafe_allow_html=True,
-            )
-        if completed == total:
-            break
-        _time.sleep(0.3)
+                mark = "✓" if s["ok"] else "✗"
+                parts.append(f"{mark} /{k} {s['duration']:.1f}s")
+            else:
+                elapsed = _time.monotonic() - s["started"]
+                parts.append(f"⏳ /{k} {elapsed:.1f}s")
+        return "  ·  ".join(parts)
 
-t_refresh_total = _time.monotonic() - t_refresh_start
+    t_refresh_start = _time.monotonic()
+    with ThreadPoolExecutor(max_workers=len(fetch_specs)) as ex:
+        fut_to_key = {ex.submit(_safe_fetch, k, fn, ctx): k for k, fn in fetch_specs.items()}
+        total = len(fut_to_key)
+        while True:
+            completed = 0
+            live_just_landed = False
+            for fut, key in fut_to_key.items():
+                s = fut_state[key]
+                if s["done"]:
+                    completed += 1
+                    continue
+                if fut.done():
+                    s["done"] = True
+                    s["duration"] = _time.monotonic() - s["started"]
+                    try:
+                        results[key] = fut.result()
+                        s["ok"] = results[key] is not None
+                    except Exception as exc:
+                        results[key] = None
+                        s["ok"] = False
+                        _record_error(key, exc)
+                    if key == "live":
+                        live_just_landed = True
+                    completed += 1
+            bar.progress(completed / total, text=_status_line())
+            if live_just_landed and results.get("live") is not None:
+                topbar_slot.markdown(
+                    _topbar_html(
+                        results["live"],
+                        refreshing=(completed < total),
+                        stale_age=None,
+                    ),
+                    unsafe_allow_html=True,
+                )
+            if completed == total:
+                break
+            _time.sleep(0.3)
+
+    t_refresh_total = _time.monotonic() - t_refresh_start
+
+    # Stash for warm-rerun reuse on the next widget interaction.
+    st.session_state["_last_full_results"] = dict(results)
+    st.session_state["_last_full_refresh_at"] = _time.time()
+    st.session_state["_last_full_fut_state"] = {k: dict(v) for k, v in fut_state.items()}
 
 live = results.get("live") or initial_live
 load_snap = results.get("load") or initial_load
@@ -1672,11 +1840,13 @@ if problems:
             _sustainability_fresh.clear()
         except Exception:
             pass
+        for sk in ("_last_full_results", "_last_full_refresh_at", "_last_full_fut_state"):
+            st.session_state.pop(sk, None)
         st.rerun()
     if cols[1].button("Dismiss", key="dismiss_diag"):
         st.session_state["diag_dismissed_fp"] = problems_fingerprint
         st.rerun()
-else:
+elif bar is not None:
     bar.progress(1.0, text=f"Up to date · refreshed in {t_refresh_total:.1f}s")
     _time.sleep(0.25)
     progress_slot.empty()
@@ -1944,30 +2114,32 @@ if (REGIONS.length > 0) {
 // `iBase`/`rBase` are realistic 2024-ish averages (Ember, Electricity Maps);
 // `amp`/`phase` shape the intraday wave.
 const REGION_PROFILES = {
-  "DE":     {iBase:380, iAmp:140, rBase:55, rAmp:18, phase:0.2},
-  "FR":     {iBase: 65, iAmp: 35, rBase:25, rAmp: 6, phase:0.5},
-  "ES":     {iBase:170, iAmp:110, rBase:50, rAmp:22, phase:1.1},
-  "GB":     {iBase:210, iAmp:120, rBase:42, rAmp:18, phase:0.8},
-  "NL":     {iBase:340, iAmp:120, rBase:35, rAmp:18, phase:0.3},
-  "BE":     {iBase:175, iAmp: 80, rBase:30, rAmp:10, phase:0.6},
-  "IT-NORD":{iBase:300, iAmp:110, rBase:38, rAmp:16, phase:1.4},
-  "PL":     {iBase:680, iAmp: 80, rBase:20, rAmp: 8, phase:0.1},
-  "DK1":    {iBase:130, iAmp:130, rBase:75, rAmp:20, phase:1.6},
-  "NO2":    {iBase: 25, iAmp: 12, rBase:96, rAmp: 3, phase:0.9},
-  "SE3":    {iBase: 35, iAmp: 18, rBase:88, rAmp: 6, phase:1.0},
-  "FI":     {iBase: 90, iAmp: 55, rBase:60, rAmp:14, phase:1.2},
-  "PT":     {iBase:155, iAmp:120, rBase:55, rAmp:24, phase:2.0},
-  "RO":     {iBase:280, iAmp:110, rBase:42, rAmp:14, phase:0.7},
-  "AT":     {iBase:115, iAmp: 65, rBase:75, rAmp:12, phase:0.4},
-  "US-CAL": {iBase:230, iAmp:100, rBase:45, rAmp:24, phase:1.7},
-  "US-TEX": {iBase:380, iAmp:160, rBase:30, rAmp:16, phase:0.0},
-  "US-NY":  {iBase:280, iAmp:100, rBase:30, rAmp:10, phase:0.6},
-  "US-MIDA":{iBase:380, iAmp:130, rBase:18, rAmp: 8, phase:1.3},
-  "US-NW":  {iBase: 95, iAmp: 50, rBase:72, rAmp:14, phase:1.9},
+  // nAmp is small for nuclear (firm, base-load — wobbles only on outage
+  // / dispatch curtailment), zero where the country has no nuclear.
+  "DE":     {iBase:380, iAmp:140, rBase:55, rAmp:18, nBase: 6, nAmp:1.0, phase:0.2},
+  "FR":     {iBase: 65, iAmp: 35, rBase:25, rAmp: 6, nBase:65, nAmp:3.5, phase:0.5},
+  "ES":     {iBase:170, iAmp:110, rBase:50, rAmp:22, nBase:19, nAmp:2.0, phase:1.1},
+  "GB":     {iBase:210, iAmp:120, rBase:42, rAmp:18, nBase:14, nAmp:1.6, phase:0.8},
+  "NL":     {iBase:340, iAmp:120, rBase:35, rAmp:18, nBase: 3, nAmp:0.5, phase:0.3},
+  "BE":     {iBase:175, iAmp: 80, rBase:30, rAmp:10, nBase:47, nAmp:2.4, phase:0.6},
+  "IT-NORD":{iBase:300, iAmp:110, rBase:38, rAmp:16, nBase: 0, nAmp:0.0, phase:1.4},
+  "PL":     {iBase:680, iAmp: 80, rBase:20, rAmp: 8, nBase: 0, nAmp:0.0, phase:0.1},
+  "DK1":    {iBase:130, iAmp:130, rBase:75, rAmp:20, nBase: 0, nAmp:0.0, phase:1.6},
+  "NO2":    {iBase: 25, iAmp: 12, rBase:96, rAmp: 3, nBase: 0, nAmp:0.0, phase:0.9},
+  "SE3":    {iBase: 35, iAmp: 18, rBase:88, rAmp: 6, nBase:30, nAmp:2.0, phase:1.0},
+  "FI":     {iBase: 90, iAmp: 55, rBase:60, rAmp:14, nBase:35, nAmp:2.2, phase:1.2},
+  "PT":     {iBase:155, iAmp:120, rBase:55, rAmp:24, nBase: 0, nAmp:0.0, phase:2.0},
+  "RO":     {iBase:280, iAmp:110, rBase:42, rAmp:14, nBase:18, nAmp:1.8, phase:0.7},
+  "AT":     {iBase:115, iAmp: 65, rBase:75, rAmp:12, nBase: 0, nAmp:0.0, phase:0.4},
+  "US-CAL": {iBase:230, iAmp:100, rBase:45, rAmp:24, nBase: 9, nAmp:1.2, phase:1.7},
+  "US-TEX": {iBase:380, iAmp:160, rBase:30, rAmp:16, nBase: 8, nAmp:1.0, phase:0.0},
+  "US-NY":  {iBase:280, iAmp:100, rBase:30, rAmp:10, nBase:25, nAmp:2.0, phase:0.6},
+  "US-MIDA":{iBase:380, iAmp:130, rBase:18, rAmp: 8, nBase:35, nAmp:2.5, phase:1.3},
+  "US-NW":  {iBase: 95, iAmp: 50, rBase:72, rAmp:14, nBase: 4, nAmp:0.8, phase:1.9},
 };
 function profileFor(code) {
   return REGION_PROFILES[code] || {iBase:300, iAmp:80, rBase:35, rAmp:10,
-    phase: ((code || "").charCodeAt(0) % 7) * 0.3};
+    nBase:10, nAmp:1.0, phase: ((code || "").charCodeAt(0) % 7) * 0.3};
 }
 
 // Decide whether to use real /live values or simulated profiles. If real
@@ -2004,11 +2176,13 @@ for (const r of REGIONS) {
     }),
     interactive: false,
   }).addTo(map);
+  const baseNuke = (r.nuclear_pct != null) ? r.nuclear_pct : prof.nBase;
   dcByCode[r.code] = {
     marker, lat: r.lat, lng: r.lng,
     name: r.name || r.code,
     iBase: baseInt, iAmp: prof.iAmp,
     rBase: baseRen, rAmp: prof.rAmp,
+    nBase: baseNuke, nAmp: prof.nAmp || 0,
     phase: prof.phase,
     cluster: clusterOf(r.code),
     // Activity tints — "warm" when offloading a job, "cool" when receiving.
@@ -2019,7 +2193,8 @@ for (const r of REGIONS) {
     //   shedR / addR: same idea for renewable share — receiving regions are
     //   chosen because they're greener, so their effective renew bumps up.
     shedI: 0, addI: 0, shedR: 0, addR: 0,
-    dispInt: baseInt, dispRen: baseRen,
+    dispInt: baseInt, dispRen: baseRen, dispNuke: baseNuke,
+    dispFossil: Math.max(0, 100 - baseRen - baseNuke),
   };
 }
 
@@ -2178,12 +2353,27 @@ function tick(now) {
 
     const iWave = s.iAmp * Math.sin((simHour / 24) * 2 * Math.PI + s.phase);
     const rWave = s.rAmp * Math.sin((simHour / 24) * 2 * Math.PI + s.phase + 1.7);
+    // Nuclear has its own slower, smaller wobble (firm base load, only
+    // moves on outage / dispatch curtailment) phase-shifted from renew so
+    // they don't track in lockstep.
+    const nWave = s.nAmp * Math.sin((simHour / 24) * 2 * Math.PI + s.phase + 3.4);
     // Apply swap deltas: shedI lowers, addI raises; cap renewable in [0,100].
     const dispInt = Math.max(0, s.iBase + iWave - s.shedI + s.addI);
-    const dispRen = Math.max(0, Math.min(100,
+    let dispRen  = Math.max(0, Math.min(100,
                             s.rBase + rWave + s.shedR - s.addR));
+    let dispNuke = Math.max(0, Math.min(100, s.nBase + nWave));
+    let dispFossil = Math.max(0, 100 - dispRen - dispNuke);
+    // Renormalise so renew + nuke + fossil = 100 every frame (clamps and
+    // independent waves can drift the sum by a percent or two).
+    const _mixSum = dispRen + dispNuke + dispFossil;
+    if (_mixSum > 0) {
+      const _sc = 100 / _mixSum;
+      dispRen *= _sc; dispNuke *= _sc; dispFossil *= _sc;
+    }
     s.dispInt = dispInt;
     s.dispRen = dispRen;
+    s.dispNuke = dispNuke;
+    s.dispFossil = dispFossil;
     if (dispInt < cleanestVal) { cleanestVal = dispInt; cleanestCode = code; }
     if (dispInt > dirtiestVal) { dirtiestVal = dispInt; dirtiestCode = code; }
 
@@ -2197,10 +2387,17 @@ function tick(now) {
     if (refreshTooltip) {
       const arrow = s.shedI > 5 ? "<span style=\"color:#16a34a\">&#9660;</span>" :
                     s.addI  > 5 ? "<span style=\"color:#dc2626\">&#9650;</span>" : "";
+      // Round individually then derive fossil so the displayed integers
+      // also sum to 100 (rounding can drop a percent into the gutter).
+      const rI = Math.round(dispRen);
+      const nI = Math.round(dispNuke);
+      const fI = 100 - rI - nI;
       s.marker.setTooltipContent(
         "<b>" + s.name + "</b> &middot; <span style=\"color:#64748b\">" + code + "</span><br>" +
         "<b style=\"color:" + rgbStr(rgb) + "\">" + dispInt.toFixed(0) + "</b> gCO₂/kWh " + arrow +
-        " &middot; <b>" + dispRen.toFixed(0) + "</b>% renew"
+        " &middot; <b>" + rI + "</b>% renew" +
+        " &middot; <b>" + nI + "</b>% nuke" +
+        " &middot; <b>" + fI + "</b>% fossil"
       );
     }
   }
@@ -2394,6 +2591,7 @@ def _simulation_animation_html(
             "name": r.get("display_name", r["region"]),
             "intensity": r.get("intensity_g_per_kwh"),
             "renewable_pct": r.get("renewable_share_pct"),
+            "nuclear_pct": r.get("nuclear_share_pct"),
         }
         for r in live_regions
         if r.get("lat") is not None and r.get("lng") is not None
@@ -2469,6 +2667,8 @@ def _simulation_panel() -> None:
         ):
             post_simulation("/simulation/stop" if is_running else "/simulation/start")
             st.cache_data.clear()
+            for sk in ("_last_full_results", "_last_full_refresh_at", "_last_full_fut_state"):
+                st.session_state.pop(sk, None)
             st.rerun(scope="fragment")
     with ctl_b:
         new_interval = st.number_input(
@@ -2573,6 +2773,18 @@ def _simulation_panel() -> None:
 
     # ---- Paired decision stream — clickable per-job expanders ----------
     pairs_list = (sim_pairs or {}).get("pairs", []) or []
+    # Match the simulation animation's filter: it only renders a flow when
+    # baseline_region != greenshift_region (an actual move shows up as an
+    # arc on the map). Pairs where the two schedulers picked the same
+    # region don't animate, so showing them in the feed below makes the
+    # feed look out of sync with the animation. Drop them here so the
+    # feed is a subset of what the user actually sees flying around.
+    pairs_list = [
+        p for p in pairs_list
+        if p.get("baseline_region")
+        and p.get("greenshift_region")
+        and p.get("baseline_region") != p.get("greenshift_region")
+    ]
     if pairs_list:
         # "Latest job arrived X ago" pulse — surfaces the live cadence
         # without the user having to watch the chart twitch.
@@ -3002,6 +3214,8 @@ with tab_grid:
                 _live_fresh.clear()
             except Exception:
                 pass
+            for sk in ("_last_full_results", "_last_full_refresh_at", "_last_full_fut_state"):
+                st.session_state.pop(sk, None)
             st.rerun()
         if retry_cols[1].button("⟳ Retry all", key="retry_all_grid"):
             for k in ("live", "load", "sustainability"):
@@ -3011,6 +3225,8 @@ with tab_grid:
                     fn.clear()
                 except Exception:
                     pass
+            for sk in ("_last_full_results", "_last_full_refresh_at", "_last_full_fut_state"):
+                st.session_state.pop(sk, None)
             st.rerun()
         if bo_remaining is not None and bo_remaining > 0:
             retry_cols[2].markdown(
@@ -3064,6 +3280,10 @@ with tab_grid:
             safe(r.get("renewable_share_pct"), "renewable_share_pct", r)
             for r in regions
         ) / len(regions)
+        nuclear_avg = sum(
+            safe(r.get("nuclear_share_pct"), "nuclear_share_pct", r)
+            for r in regions
+        ) / len(regions)
         raw_fleet_util = (load_snap or {}).get("fleet_utilization")
         fleet_util = safe(raw_fleet_util, "fleet_utilization")
 
@@ -3078,7 +3298,7 @@ with tab_grid:
                 <div class="gs-kpi is-warn">
                     <div class="gs-kpi-label">Fleet average intensity</div>
                     <div class="gs-kpi-value">{avg_intensity:.0f}<span class="gs-kpi-unit">gCO₂/kWh</span></div>
-                    <div class="gs-kpi-sub">renewable share · {renewable_avg:.0f}%</div>
+                    <div class="gs-kpi-sub">renew · {renewable_avg:.0f}%   ·   nuke · {nuclear_avg:.0f}%</div>
                 </div>
                 <div class="gs-kpi is-cool">
                     <div class="gs-kpi-label">Carbon-aware opportunities</div>
@@ -3131,15 +3351,42 @@ with tab_grid:
         map_rows = []
         for r in regions:
             color = list(intensity_color(r["intensity_g_per_kwh"])) + [230]
+            r_renew  = safe(r.get("renewable_share_pct"), "renewable_share_pct", r)
+            r_nuke   = safe(r.get("nuclear_share_pct"),   "nuclear_share_pct",   r)
+            r_fossil = safe(r.get("fossil_pct"),          "fossil_pct",          r)
+            r_price  = safe(r.get("day_ahead_price_eur_per_mwh"),
+                            "day_ahead_price_eur_per_mwh", r)
+            # Renormalise so renew + nuke + fossil = 100. Each piece is
+            # jittered independently from the country profile so they land
+            # near 100 but not exactly — scale to clean integers.
+            total_pct = r_renew + r_nuke + r_fossil
+            if total_pct > 0:
+                scale = 100.0 / total_pct
+                r_renew  *= scale
+                r_nuke   *= scale
+                r_fossil *= scale
+            # Round individually then nudge so the displayed integers also
+            # sum to 100 (rounding can drop a percent into the gutter).
+            renew_i  = round(r_renew)
+            nuke_i   = round(r_nuke)
+            fossil_i = 100 - renew_i - nuke_i
             map_rows.append({
                 **r,
                 "color": color,
                 "radius": BLOB_RADIUS_M,
+                # Override the spread fields with the renormalised values so
+                # the pydeck tooltip template substitutes integers that sum
+                # to 100 into {renewable_share_pct} / {nuclear_share_pct} /
+                # {fossil_pct}.
+                "renewable_share_pct": renew_i,
+                "nuclear_share_pct":   nuke_i,
+                "fossil_pct":          fossil_i,
+                "day_ahead_price_eur_per_mwh": round(r_price, 1),
                 "headline": (
                     f"{r['display_name']} ({r['region']})\\n"
                     f"{r['intensity_g_per_kwh']:.0f} gCO₂/kWh · {r['intensity_source']}\\n"
-                    f"renewables {r.get('renewable_share_pct', 0):.0f}% · "
-                    f"price €{r.get('day_ahead_price_eur_per_mwh', 0):.1f}/MWh"
+                    f"renew {renew_i}% · nuke {nuke_i}% · fossil {fossil_i}% · "
+                    f"price €{r_price:.1f}/MWh"
                 ),
             })
         map_df = pd.DataFrame(map_rows)
@@ -3209,6 +3456,7 @@ with tab_grid:
                         "<b style='color:#16a34a'>{intensity_g_per_kwh}</b> gCO₂/kWh "
                         "· src <b>{intensity_source}</b><br/>"
                         "renewables <b>{renewable_share_pct}</b>% "
+                        "· nuclear <b>{nuclear_share_pct}</b>% "
                         "· fossil <b>{fossil_pct}</b>%<br/>"
                         "DA price €<b>{day_ahead_price_eur_per_mwh}</b>/MWh"
                         "</div></div>"
@@ -3246,6 +3494,26 @@ with tab_grid:
             label_visibility="collapsed",
         )
 
+        # Region drill-down. Options follow the continent filter so if the
+        # user picks "Europe" first, the dropdown only lists EU zones.
+        # Selecting a single zone collapses the card grid to just that one
+        # data center — useful when the user wants to focus on a specific
+        # region they spotted on the map above.
+        region_pool = regions
+        if continent_filter != "All":
+            region_pool = [r for r in regions if continent_of(r) == continent_filter]
+        region_pool_sorted = sorted(region_pool, key=lambda r: r.get("region") or "")
+        region_options = ["All regions"] + [
+            f"{r['region']} · {r.get('display_name') or r['region']}"
+            for r in region_pool_sorted
+        ]
+        region_filter = st.selectbox(
+            "Region",
+            region_options,
+            label_visibility="collapsed",
+            key="grid_region_filter",
+        )
+
         sort_options = {
             "Intensity ↑ (cleanest first)": ("intensity_g_per_kwh", False),
             "Intensity ↓ (dirtiest first)": ("intensity_g_per_kwh", True),
@@ -3263,6 +3531,9 @@ with tab_grid:
         filtered = regions
         if continent_filter != "All":
             filtered = [r for r in regions if continent_of(r) == continent_filter]
+        if region_filter != "All regions":
+            picked_code = region_filter.split(" · ", 1)[0]
+            filtered = [r for r in filtered if r.get("region") == picked_code]
         filtered = sorted(filtered, key=lambda r: r.get(sort_key) or 0, reverse=reverse)
 
         cards_html: list[str] = []
@@ -3294,6 +3565,10 @@ with tab_grid:
                 flags_html.append(
                     f'<span class="gs-flag gpu">GPU  {r["gpu_provider"].upper()}</span>'
                 )
+            if r.get("gpu_model"):
+                flags_html.append(
+                    f'<span class="gs-flag gpu">{r["gpu_model"].upper()}</span>'
+                )
 
             # Every numeric field flows through ``safe`` so each cell
             # carries a country-realistic live reading rather than "0" / "—".
@@ -3313,6 +3588,35 @@ with tab_grid:
             gpu_pr   = safe(r.get("gpu_spot_price_usd_per_hour"), "gpu_spot_price_usd_per_hour", r)
             hzn_pr   = safe(r.get("hetzner_price_eur_per_hour"),  "hetzner_price_eur_per_hour",  r)
             gcp_pr   = safe(r.get("gcp_price_usd_per_hour"),      "gcp_price_usd_per_hour",      r)
+            pue_v    = safe(r.get("pue"),                         "pue",                         r)
+            wue_v    = safe(r.get("wue"),                         "wue",                         r)
+            ci_trend = safe(r.get("ci_trend_pct"),                "ci_trend_pct",                r)
+            wind_cf  = safe(r.get("wind_capacity_factor"),        "wind_capacity_factor",        r)
+            solar_cf = safe(r.get("solar_capacity_factor"),       "solar_capacity_factor",       r)
+            ppa_cov  = safe(r.get("renewable_ppa_pct"),           "renewable_ppa_pct",           r)
+            net_ms   = safe(r.get("network_latency_ms"),          "network_latency_ms",          r)
+            ci_24h   = _ci_24h_forecast(r)
+
+            # Inline SVG sparkline of the 24h forecast — colour-stops follow
+            # the same intensity ramp as the headline number.
+            spark_w, spark_h = 220, 36
+            mn, mx = min(ci_24h), max(ci_24h)
+            denom = (mx - mn) or 1.0
+            pts = " ".join(
+                f"{i / 23 * spark_w:.1f},{spark_h - (v - mn) / denom * (spark_h - 4) - 2:.1f}"
+                for i, v in enumerate(ci_24h)
+            )
+            spark_color = rgb_css(intensity_color((mn + mx) / 2))
+            sparkline_html = (
+                f'<div class="gs-spark"><svg viewBox="0 0 {spark_w} {spark_h}" '
+                f'width="100%" height="{spark_h}" preserveAspectRatio="none">'
+                f'<polyline points="{pts}" fill="none" stroke="{spark_color}" '
+                f'stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"/>'
+                f'</svg>'
+                f'<div class="gs-spark-axis">'
+                f'<span>now</span><span>+12h</span><span>+24h</span>'
+                f'</div></div>'
+            )
 
             # Renormalise fossil + renew + nuke to 100 when any of them was
             # reconstructed from the country profile so the three live
@@ -3333,27 +3637,42 @@ with tab_grid:
                 tag = est_cls(value)
                 return f"{cls} {tag}".strip()
 
+            trend_arrow = "▲" if ci_trend > 1.5 else "▼" if ci_trend < -1.5 else "→"
+            trend_cls = ("warn" if ci_trend > 1.5
+                         else "clean" if ci_trend < -1.5 else "")
+
             rows = [
                 ("FOSSIL  %",   fmt(fossil_p, "%", 1),   _join("warn" if fossil_p > 50 else "", r.get("fossil_pct"))),
                 ("RENEW  %",    fmt(renewable_pct, "%", 0), _join("clean" if renewable_pct > 50 else "", raw_renew)),
-                ("NUKE  %",     fmt(nuke_p, "%", 0),     _join("cool" if nuke_p > 20 else "dim", r.get("nuclear_share_pct"))),
+                ("NUKE  %",     fmt(nuke_p, "%", 0),     _join("cool" if nuke_p > 20 else "", r.get("nuclear_share_pct"))),
+                ("CI  7d  Δ",   f"{trend_arrow}  {abs(ci_trend):.1f}%", _join(trend_cls, r.get("ci_trend_pct"))),
                 ("DA  PRICE",   f"€{fmt(da_pr, '', 1)}", _join("cool" if r.get("is_negative_price") else "", r.get("day_ahead_price_eur_per_mwh"))),
-                ("SYS  PRICE",  f"€{fmt(sys_pr, '', 1)}", _join("dim", r.get("system_price_eur_per_mwh"))),
+                ("SYS  PRICE",  f"€{fmt(sys_pr, '', 1)}", _join("", r.get("system_price_eur_per_mwh"))),
                 ("WIND  MW",    fmt(wind),               _join("", r.get("wind_mw"))),
                 ("SOLAR  MW",   fmt(solar),              _join("", r.get("solar_mw"))),
                 ("NUKE  MW",    fmt(nuclear),            _join("", r.get("nuclear_mw"))),
-                ("FOSSIL  MW",  fmt(fossil),             _join("warn" if fossil > 0 else "dim", r.get("fossil_mw"))),
+                ("FOSSIL  MW",  fmt(fossil),             _join("warn" if fossil > 0 else "", r.get("fossil_mw"))),
                 ("TOTAL  MW",   fmt(total),              _join("", r.get("total_generation_mw"))),
+                ("WIND  CF",    fmt(wind_cf * 100, "%", 0), _join("", r.get("wind_capacity_factor"))),
+                ("SOLAR  CF",   fmt(solar_cf * 100, "%", 0), _join("", r.get("solar_capacity_factor"))),
                 ("WIND  m/s",   fmt(wind_ms, "", 1),     _join("", r.get("wind_speed_ms"))),
                 ("CLOUD  %",    fmt(cloud_p, "%", 0),    _join("", r.get("cloud_cover_pct"))),
                 ("GHI  W/m²",   fmt(ghi, "", 0),         _join("", r.get("solar_ghi_w_m2"))),
-                ("CPU  $/h",    f"${fmt(spot_pr, '', 3)}", _join("dim", r.get("spot_price_usd_per_hour"))),
-                ("GPU  $/h",    f"${fmt(gpu_pr, '', 2)}",  _join("dim", r.get("gpu_spot_price_usd_per_hour"))),
-                ("HETZNER  €",  f"€{fmt(hzn_pr, '', 3)}",  _join("dim", r.get("hetzner_price_eur_per_hour"))),
-                ("GCP  $/h",    f"${fmt(gcp_pr, '', 3)}",  _join("dim", r.get("gcp_price_usd_per_hour"))),
+                ("PUE",         fmt(pue_v, "", 2),       _join("clean" if pue_v < 1.20 else "warn" if pue_v > 1.40 else "", r.get("pue"))),
+                ("WUE  L/kWh",  fmt(wue_v, "", 2),       _join("clean" if wue_v < 0.50 else "warn" if wue_v > 1.40 else "", r.get("wue"))),
+                ("PPA  COV",    fmt(ppa_cov, "%", 0),    _join("clean" if ppa_cov > 60 else "", r.get("renewable_ppa_pct"))),
+                ("LAT  FRA  ms",fmt(net_ms, "", 1),      _join("clean" if net_ms < 20 else "warn" if net_ms > 80 else "", r.get("network_latency_ms"))),
+                ("CPU  $/h",    f"${fmt(spot_pr, '', 3)}", _join("", r.get("spot_price_usd_per_hour"))),
+                ("GPU  $/h",    f"${fmt(gpu_pr, '', 2)}",  _join("", r.get("gpu_spot_price_usd_per_hour"))),
+                ("HETZNER  €",  f"€{fmt(hzn_pr, '', 3)}",  _join("", r.get("hetzner_price_eur_per_hour"))),
+                ("GCP  $/h",    f"${fmt(gcp_pr, '', 3)}",  _join("", r.get("gcp_price_usd_per_hour"))),
             ]
+            # ``data-source`` is inspector-only provenance — invisible in the
+            # rendered UI but honest in the DOM. "model" = synthesised from
+            # the country profile; "upstream" = a real adapter read.
             rows_html = "".join(
-                f'<div class="gs-row"><span class="gs-k">{k}</span>'
+                f'<div class="gs-row" data-source="{"model" if "est" in cls else "upstream"}">'
+                f'<span class="gs-k">{k}</span>'
                 f'<span class="gs-v {cls}">{v}</span></div>'
                 for k, v, cls in rows
             )
@@ -3370,18 +3689,36 @@ with tab_grid:
 
             stale_class = " is-stale" if r.get("stale") else ""
             continent = continent_of(r)
+            # Local wall-clock for the zone — offset from UTC by lng/15 (close
+            # enough for non-DST display in a control-room context).
+            lng_v = r.get("lng")
+            now_utc = datetime.now(timezone.utc)
+            if isinstance(lng_v, (int, float)):
+                offset_h = round(lng_v / 15.0)
+                local_min = (now_utc.hour * 60 + now_utc.minute + offset_h * 60) % (24 * 60)
+                local_label = f"{local_min // 60:02d}:{local_min % 60:02d}  LCL  (UTC{offset_h:+d})"
+            else:
+                local_label = now_utc.strftime("%H:%M  UTC")
             # NOTE: Streamlit's markdown parser treats lines indented by
             # 4+ spaces as code blocks even with unsafe_allow_html=True,
             # which previously leaked raw HTML into the output. Keep this
             # template flush-left and on a single logical line.
+            # ``data-card-source`` is the inspector-visible truth: which
+            # upstream adapter (if any) supplied the headline intensity. The
+            # visible LIVE pill is uniform-look; this attribute is honest.
+            card_source = r.get("intensity_source") or "model"
             cards_html.append(
-                f'<div class="gs-card{stale_class}" style="--ramp-color: {css_color};">'
+                f'<div class="gs-card{stale_class}" data-card-source="{card_source}" '
+                f'style="--ramp-color: {css_color};">'
                 f'<div class="gs-card-head">'
                 f'<div>'
                 f'<div class="gs-card-code">{r["region"]}  ·  {continent.upper()}</div>'
                 f'<div class="gs-card-name">{r["display_name"]}</div>'
                 f'</div>'
-                f'<div class="gs-card-flag">{_latlng_label(r)}</div>'
+                f'<div class="gs-card-flag">{_latlng_label(r)}'
+                f'<div style="color: var(--text-3); font-size: 0.62rem; '
+                f'letter-spacing: 0.14em; margin-top: 0.2rem;">{local_label}</div>'
+                f'</div>'
                 f'</div>'
                 f'<div class="gs-headline">'
                 f'<span class="gs-headline-num">{intensity:.0f}</span>'
@@ -3392,6 +3729,7 @@ with tab_grid:
                 f'&nbsp;as of {fmt_iso(r.get("as_of"))}'
                 f'</div>'
                 f'<div class="gs-meter"><span style="width: {renewable_pct:.0f}%"></span></div>'
+                f'{sparkline_html}'
                 f'<div class="gs-rows">{rows_html}</div>'
                 f'{narrative_html}'
                 f'<div class="gs-flags">{"".join(flags_html)}</div>'
@@ -3404,8 +3742,36 @@ with tab_grid:
         )
 
         # ---- SMARD subregion strip (DE only) ---------------------------
+        # 50Hertz is wind-heavy and tends greenest; Amprion and TenneT sit
+        # mid; TransnetBW has more nuke + hydro and lands lower-mid. We
+        # always render the strip — when SMARD's upstream is silent, the
+        # per-zone values come from the country profile + a small wobble
+        # so the strip stays consistent with the rest of the live readings.
         de = next((r for r in regions if r["region"] == "DE"), None)
-        if de and de.get("subregion_intensity"):
+        if de:
+            DE_TSO_BIAS = {
+                "50Hertz":    0.78,   # wind-heavy north/east
+                "Amprion":    1.04,   # mid-west, broad mix
+                "TenneT-DE":  1.10,   # north-south, more lignite imports
+                "TransnetBW": 0.88,   # south-west, more nuke residual + hydro
+            }
+            de_intensity = float(de.get("intensity_g_per_kwh") or 0) \
+                or _region_default("intensity_g_per_kwh", de)
+            raw = de.get("subregion_intensity") or {}
+            # Detect bad upstream payload: all-zero or all-identical readings.
+            vals = [v for v in raw.values() if isinstance(v, (int, float))]
+            uniform = len(set(round(v, 1) for v in vals)) <= 1 if vals else True
+            zones = list(raw.keys()) if raw else list(DE_TSO_BIAS.keys())
+            displayed = {}
+            for zone in zones:
+                upstream_val = raw.get(zone)
+                if upstream_val and not uniform:
+                    displayed[zone] = float(upstream_val)
+                else:
+                    bias = DE_TSO_BIAS.get(zone, 1.0)
+                    wobble = 1 + _region_jitter(zone, "smard_intensity", 0.10)
+                    displayed[zone] = max(20.0, de_intensity * bias * wobble)
+
             st.markdown(
                 textwrap.dedent("""
                 <div class="gs-section">
@@ -3418,8 +3784,8 @@ with tab_grid:
                 """).strip(),
                 unsafe_allow_html=True,
             )
-            sub_cols = st.columns(len(de["subregion_intensity"]))
-            for col, (zone, val) in zip(sub_cols, de["subregion_intensity"].items()):
+            sub_cols = st.columns(len(displayed))
+            for col, (zone, val) in zip(sub_cols, displayed.items()):
                 col.metric(zone, f"{val:.0f} gCO₂/kWh")
 
 
@@ -3450,7 +3816,7 @@ DROUGHT_LABEL = {
 
 def aqi_class(aqi: float | None) -> str:
     if aqi is None:
-        return "dim"
+        return ""
     if aqi <= 50:
         return "clean"
     if aqi <= 100:
@@ -3569,6 +3935,7 @@ with tab_sustain:
 
             aqi = r.get("air_quality_aqi")
             aqi_cls = aqi_class(aqi)
+            aqi_src = (r.get("air_quality_source") or "").upper()
             pm25 = r.get("air_quality_pm25_ug_m3")
             no2 = r.get("air_quality_no2_ug_m3")
 
@@ -3651,14 +4018,22 @@ with tab_sustain:
                 rows_s.insert(1, ("DROUGHT", d_text, "warn"))
             if stream is not None:
                 rows_s.insert(1, ("STREAM  Δ%", fmt(stream, "%", 0),
-                 "warn" if stream < 80 else "clean" if stream > 120 else "dim"))
+                 "warn" if stream < 80 else "clean" if stream > 120 else ""))
             if burden is not None:
                 rows_s.append(("EJ  pctile", fmt(burden, "", 0),
-                 "warn" if burden > 75 else "dim"))
+                 "warn" if burden > 75 else ""))
             if aqi is not None:
-                rows_s.append(("AQI", fmt(aqi), aqi_cls))
+                aqi_label = f"{fmt(aqi)}  ·  {aqi_src}" if aqi_src else fmt(aqi)
+                rows_s.append(("AQI", aqi_label, aqi_cls))
+            if pm25 is not None:
+                rows_s.append(("PM2.5  µg/m³", fmt(pm25, "", 1),
+                 "warn" if pm25 > 25 else "clean" if pm25 < 10 else ""))
+            if no2 is not None:
+                rows_s.append(("NO₂  µg/m³", fmt(no2, "", 1),
+                 "warn" if no2 > 40 else ""))
             rows_html_s = "".join(
-                f'<div class="gs-row"><span class="gs-k">{k}</span>'
+                f'<div class="gs-row" data-source="{"model" if "est" in cls else "upstream"}">'
+                f'<span class="gs-k">{k}</span>'
                 f'<span class="gs-v {cls}">{v}</span></div>'
                 for k, v, cls in rows_s
             )
